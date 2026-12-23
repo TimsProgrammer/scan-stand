@@ -1,0 +1,184 @@
+// Отчёт стенда одним текстом: его копируют и присылают разработчику. Чистая функция — проверяется в Node.
+//
+// В отчёте нет ни криптохвостов, ни полных номеров: коробка — последние 6 цифр, упаковка — GTIN и 4 знака
+// серийного номера. Этого хватает, чтобы понять, что зашито в этикетках и как быстро они читаются.
+
+import { maskKey, shapeOf, kindLabel, formatLabel, expiryLabel } from '../shared/scan-core.js';
+import { median } from '../shared/scan-session.js';
+
+const KIND_ORDER = ['box', 'unit', 'gtin', 'other'];
+
+export function num(value, digits = 0) {
+  if (!Number.isFinite(value)) return '—';
+  return value.toFixed(digits).replace('.', ',');
+}
+
+/** «1 раз», «2 раза», «5 раз». */
+export function plural(n, one, few, many) {
+  const tens = Math.abs(n) % 100;
+  const units = tens % 10;
+  if (tens > 10 && tens < 20) return many;
+  if (units === 1) return one;
+  if (units >= 2 && units <= 4) return few;
+  return many;
+}
+
+function stamp(date) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(date.getDate())}.${p(date.getMonth() + 1)}.${date.getFullYear()} ${p(date.getHours())}:${p(date.getMinutes())}`;
+}
+
+function formatsOf(item) {
+  return [...item.formats].sort().map(formatLabel).join(' + ');
+}
+
+/**
+ * @param {object} d
+ * @param {string} d.version версия стенда
+ * @param {Date} d.when
+ * @param {object} d.env среда: telegram ({platform, version} или null), userAgent, model, screen, cores, memory
+ * @param {object|null} d.camera камера: label, width, height, fps, torch, zoom, focusModes
+ * @param {object} d.decoder распознаватель: kind, version, formats, nativeSupported, nativeReason, initMs
+ * @param {object} d.settings настройки: roi, resolution, confirmReads, tryHarder
+ * @param {{w: number, h: number}|null} d.area размер распознаваемой области в точках
+ * @param {object} d.frames итог FrameStats.summary() и innerMedianMs
+ * @param {{barPx: number[], boxSide: number[], unitSide: number[]}} [d.sizes] размеры прочитанных кодов в кадре
+ * @param {import('../shared/scan-session.js').ScanSession} d.session
+ * @param {number|null} d.firstReadMs время от включения камеры до первого принятого кода
+ * @param {number} [d.listLimit]
+ */
+export function buildReport(d) {
+  const lines = [];
+  const s = d.session;
+  const counts = s.counts();
+  lines.push(`СТЕНД СКАНЕРА ${d.version} · ${stamp(d.when)}`);
+
+  const env = d.env || {};
+  lines.push('Среда: ' + (env.telegram
+    ? `Telegram ${env.telegram.platform || '?'}, Mini Apps ${env.telegram.version || '?'}`
+    : 'браузер, не Telegram'));
+  if (env.model) lines.push('Телефон: ' + env.model);
+  if (env.userAgent) lines.push('Браузер: ' + env.userAgent);
+  const hw = [];
+  if (env.screen) hw.push('экран ' + env.screen);
+  if (env.cores) hw.push('ядер ' + env.cores);
+  if (env.memory) hw.push('память ' + env.memory + ' ГБ');
+  if (hw.length) lines.push('Устройство: ' + hw.join(', '));
+
+  if (d.camera) {
+    const c = d.camera;
+    const parts = [`${c.width}×${c.height}`];
+    if (c.fps) parts.push(num(c.fps) + ' к/с');
+    parts.push('фонарик ' + (c.torch ? 'есть' : 'нет'));
+    parts.push(c.zoom
+      ? `приближение ${num(c.zoom.min, 1)}–${num(c.zoom.max, 1)}` + (c.zoomNow ? ` (сейчас ${num(c.zoomNow, 1)})` : '')
+      : 'приближения нет');
+    parts.push(c.focusModes && c.focusModes.length ? 'фокус: ' + c.focusModes.join('/') : 'фокус не управляется');
+    lines.push('Камера: ' + parts.join(', ') + (c.label ? ` («${c.label}»)` : ''));
+    if (c.count > 1) lines.push(`Камер у телефона: ${c.count}, выбрана №${c.index + 1}`);
+  } else {
+    lines.push('Камера: не включалась');
+  }
+
+  const dec = d.decoder || {};
+  lines.push('Распознаватель: ' + (dec.kind === 'native'
+    ? 'встроенный в телефон'
+    : `zxing-wasm ${dec.version || ''}`.trim()) +
+    (dec.initMs ? `, запуск ${num(dec.initMs)} мс` : ''));
+  lines.push('Встроенный распознаватель: ' + (dec.nativeSupported && dec.nativeSupported.length
+    ? 'читает ' + dec.nativeSupported.join(', ')
+    : 'нет' + (dec.nativeReason ? ` (${dec.nativeReason})` : '')));
+
+  const st = d.settings || {};
+  const asked = { 720: '1280×720', 1080: '1920×1080', max: 'наибольшее' }[st.resolution];
+  lines.push('Настройки: ' + [
+    asked ? 'запрошено разрешение ' + asked : null,
+    st.roi === false ? 'весь кадр' : 'область в рамке',
+    d.area ? `${d.area.w}×${d.area.h} точек` : null,
+    `линейный код с ${st.confirmReads || 1}-го чтения`,
+    dec.kind === 'native' ? null : (st.tryHarder === false ? 'быстрый поиск' : 'усиленный поиск'),
+  ].filter(Boolean).join(', '));
+
+  const f = d.frames || {};
+  lines.push(`Кадры: обработано ${f.frames || 0}, с кодом ${f.framesWithCode || 0}; ` +
+    `кадр — ${num(f.medianMs)} мс (95% — до ${num(f.p95Ms)} мс)` +
+    (f.innerMedianMs !== undefined && dec.kind !== 'native' ? `, из них распознавание ${num(f.innerMedianMs)} мс` : '') +
+    `; кадров в секунду — ${num(f.fps, 1)}`);
+
+  const sz = d.sizes || {};
+  const sizeParts = [];
+  if (sz.barPx && sz.barPx.length) {
+    sizeParts.push(`штрих номера коробки — ${num(median(sz.barPx), 1)} точки (самый мелкий — ${num(Math.min(...sz.barPx), 1)})`);
+  }
+  if (sz.boxSide && sz.boxSide.length) {
+    sizeParts.push(`квадратный код коробки — сторона ${num(median(sz.boxSide))} точек (от ${num(Math.min(...sz.boxSide))})`);
+  }
+  if (sz.unitSide && sz.unitSide.length) {
+    sizeParts.push(`код упаковки — сторона ${num(median(sz.unitSide))} точек (от ${num(Math.min(...sz.unitSide))})`);
+  }
+  if (sizeParts.length) lines.push('Размер кодов в кадре: ' + sizeParts.join('; '));
+
+  lines.push(`Принято: коробок ${counts.box}, упаковок ${counts.unit}, штрих-кодов товара ${counts.gtin}, ` +
+    `постороннего ${counts.other}; повторов ${counts.duplicates}`);
+  const iv = s.stats.intervals;
+  lines.push(iv.length
+    ? `Темп: между новыми кодами ${num(median(iv) / 1000, 1)} с (промежутков: ${iv.length})`
+    : 'Темп: мало данных — нужно хотя бы два кода подряд');
+  if (d.firstReadMs !== null && d.firstReadMs !== undefined) {
+    lines.push(`Первый код — через ${num(d.firstReadMs / 1000, 1)} с после включения камеры`);
+  }
+
+  const rejected = Object.entries(s.stats.rejected);
+  const reasons = { 'sscc-check': 'контрольная цифра коробки', 'gtin-check': 'контрольная цифра GTIN', empty: 'пустой код' };
+  lines.push('Отброшено: ' + (rejected.length
+    ? rejected.map(([r, n]) => `${reasons[r] || r} — ${n}`).join(', ')
+    : 'ничего'));
+  const u = s.unconfirmedSummary();
+  lines.push(`Линейные коды, прочитанные один раз и не подтверждённые: ${u.total}` +
+    (u.total ? ` (потом приняты — ${u.later}, так и не приняты — ${u.never.length}, ` +
+      `похожи на принятые — ${u.similar.length})` : ''));
+
+  if (s.pass === 2) {
+    const cmp = s.comparePasses();
+    lines.push(`Два прохода: совпало ${cmp.both.length}, только в первом ${cmp.onlyFirst.length}, ` +
+      `только во втором ${cmp.onlySecond.length}, похожих пар ${cmp.similar.length}`);
+  } else {
+    lines.push('Два прохода: второй не делали');
+  }
+
+  // Что зашито в этикетках: вид, строение и чем читается.
+  const groups = new Map();
+  for (const item of s.list()) {
+    const key = item.kind + '|' + shapeOf(item.parsed) + '|' + formatsOf(item);
+    const g = groups.get(key) || { kind: item.kind, shape: shapeOf(item.parsed), formats: formatsOf(item), n: 0, extra: new Set() };
+    g.n++;
+    if (item.parsed.batch) g.extra.add('серия');
+    if (item.parsed.expiry) g.extra.add('срок');
+    if (item.parsed.count) g.extra.add('количество');
+    if (item.parsed.contentGtin) g.extra.add('товар');
+    groups.set(key, g);
+  }
+  const ordered = [...groups.values()].sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || b.n - a.n);
+  lines.push('Что в этикетках:');
+  if (!ordered.length) lines.push(' — пока ничего не отсканировано');
+  for (const g of ordered) {
+    lines.push(` — ${kindLabel(g.kind)}: ${g.shape}; ${g.formats} — ${g.n} шт.` +
+      (g.extra.size ? '; на этикетке есть: ' + [...g.extra].join(', ') : ''));
+  }
+
+  // Столько, чтобы отчёт помещался в одно сообщение Telegram (4096 знаков).
+  const limit = d.listLimit || 15;
+  const list = s.list();
+  if (list.length) {
+    lines.push(`Последние коды (${Math.min(limit, list.length)} из ${list.length}):`);
+    for (const item of list.slice(-limit).reverse()) {
+      const extra = [];
+      if (item.parsed.batch) extra.push('серия ' + item.parsed.batch);
+      if (item.parsed.expiry) extra.push('срок ' + (expiryLabel(item.parsed.expiry) || item.parsed.expiry));
+      if (item.parsed.count) extra.push(item.parsed.count + ' шт.');
+      lines.push(` ${item.n}. ${kindLabel(item.kind)} ${maskKey(item.parsed)} · ${formatsOf(item)} · видели ${item.sightings} ${plural(item.sightings, 'раз', 'раза', 'раз')}` +
+        (extra.length ? ' · ' + extra.join(', ') : ''));
+    }
+  }
+  return lines.join('\n');
+}

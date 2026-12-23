@@ -1,0 +1,231 @@
+/* Стенд сканера. Тёмный по умолчанию: на складе экран не должен слепить; внутри Telegram берутся цвета темы. */
+:root {
+  --bg: var(--tg-theme-bg-color, #14171a);
+  --panel: var(--tg-theme-secondary-bg-color, #1e2328);
+  --text: var(--tg-theme-text-color, #eef1f4);
+  --hint: var(--tg-theme-hint-color, #8d98a5);
+  --accent: var(--tg-theme-button-color, #2f8fe6);
+  --accent-text: var(--tg-theme-button-text-color, #ffffff);
+  --ok: #2fbf71;
+  --dup: #e6b422;
+  --bad: #e5484d;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.35 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  padding: 0 10px calc(16px + env(safe-area-inset-bottom));
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0 6px;
+}
+
+h1 { font-size: 17px; margin: 0; }
+h2 { font-size: 17px; margin: 0 0 8px; }
+h3 { font-size: 15px; margin: 16px 0 4px; }
+
+.badge {
+  font-size: 12px;
+  color: var(--hint);
+  background: var(--panel);
+  border-radius: 10px;
+  padding: 2px 8px;
+}
+
+#cam {
+  position: relative;
+  height: 42vh;
+  min-height: 230px;
+  background: #000;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 3px solid transparent;
+  transition: border-color .12s;
+}
+#cam.flash-ok { border-color: var(--ok); }
+#cam.flash-dup { border-color: var(--dup); }
+#cam.flash-bad { border-color: var(--bad); }
+
+#video, #overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+#video { object-fit: cover; }
+#overlay { pointer-events: none; }
+
+#guide {
+  position: absolute;
+  left: 6%;
+  right: 6%;
+  /* Рамка почти во всю высоту: длинные коды на коробках наклеены вертикально. */
+  top: 10%;
+  bottom: 10%;
+  border: 2px solid rgba(255, 255, 255, .75);
+  border-radius: 10px;
+  box-shadow: 0 0 0 2000px rgba(0, 0, 0, .28);
+  pointer-events: none;
+}
+#cam.full #guide { display: none; }
+
+#camControls {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+#camControls button {
+  background: rgba(0, 0, 0, .55);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, .35);
+  border-radius: 16px;
+  padding: 5px 11px;
+  font-size: 14px;
+}
+#camControls button.on { background: #fff; color: #000; }
+#zoomBtns { display: inline-flex; gap: 6px; }
+#cameraBtn { margin-left: auto; }
+
+#camPlaceholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  text-align: center;
+  background: #000;
+}
+#camPlaceholder p { color: #b6bfc9; margin: 0; font-size: 13px; }
+
+button {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid rgba(128, 128, 128, .35);
+  border-radius: 10px;
+  padding: 9px 12px;
+  -webkit-tap-highlight-color: transparent;
+}
+button.primary { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+button.armed { background: var(--bad); color: #fff; border-color: transparent; }
+button:disabled { opacity: .5; }
+
+.now {
+  margin: 8px 0 6px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 16px;
+  min-height: 40px;
+  border-left: 5px solid transparent;
+  overflow-wrap: anywhere;
+}
+.now.idle { color: var(--hint); }
+.now.ok { border-left-color: var(--ok); }
+.now.dup { border-left-color: var(--dup); }
+.now.bad { border-left-color: var(--bad); }
+
+#counters {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  text-align: center;
+}
+#counters div { background: var(--panel); border-radius: 10px; padding: 6px 2px; }
+#counters b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+#counters span { font-size: 12px; color: var(--hint); }
+
+#speed {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 8px 2px 0;
+  font-size: 13px;
+  color: var(--hint);
+}
+#speed b { color: var(--text); font-variant-numeric: tabular-nums; }
+
+#passLine, #error { margin: 8px 2px 0; font-size: 14px; }
+#error { color: var(--bad); }
+
+#actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0;
+}
+#actions button { flex: 1 1 auto; }
+
+#list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+#list li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 7px 4px;
+  border-bottom: 1px solid rgba(128, 128, 128, .2);
+  overflow-wrap: anywhere;
+}
+#list li .n { color: var(--hint); font-size: 12px; min-width: 26px; text-align: right; font-variant-numeric: tabular-nums; }
+#list li .main { flex: 1; }
+#list li .sub { display: block; color: var(--hint); font-size: 12px; }
+#list li .seen { color: var(--hint); font-size: 12px; font-variant-numeric: tabular-nums; }
+#list li.second .main::after { content: " ✓✓"; color: var(--ok); }
+
+#listEmpty { color: var(--hint); font-size: 13px; margin: 10px 2px; }
+
+.panel {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  background: var(--bg);
+  padding: 14px 12px calc(14px + env(safe-area-inset-bottom));
+  overflow: auto;
+}
+.panel p { margin: 6px 0; }
+.panel label { display: block; margin: 12px 0 0; }
+.panel label.check { display: flex; gap: 8px; align-items: center; }
+.panel select, .panel textarea, .panel input[type="file"] {
+  width: 100%;
+  margin-top: 4px;
+  font: inherit;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid rgba(128, 128, 128, .35);
+  border-radius: 8px;
+  padding: 8px;
+}
+.panel textarea { font: 12px/1.35 ui-monospace, Menlo, Consolas, monospace; }
+.panel pre { white-space: pre-wrap; background: var(--panel); border-radius: 8px; padding: 8px; font-size: 12px; }
+.note { color: var(--hint); font-size: 13px; }
+.row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+.row button { flex: 1 1 auto; }
+
+footer { color: var(--hint); font-size: 12px; margin-top: 14px; }
+footer p { margin: 0; }
+
+[hidden] { display: none !important; }

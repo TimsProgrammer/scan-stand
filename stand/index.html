@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="robots" content="noindex, nofollow">
+<title>Стенд сканера маркировки</title>
+<!-- Значка у страницы нет: пустая ссылка, чтобы браузер не запрашивал favicon.ico. -->
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="stand.css">
+<!-- Нужен только внутри Telegram: полный экран, вибрация, запрет закрытия свайпом. Без него страница работает. -->
+<script src="https://telegram.org/js/telegram-web-app.js" async onerror="window.__tgScriptFailed = true"></script>
+</head>
+<body>
+<header>
+  <h1>Стенд сканера</h1>
+  <span id="env" class="badge">…</span>
+</header>
+
+<section id="cam">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="overlay"></canvas>
+  <div id="guide"></div>
+  <div id="camControls" hidden>
+    <button id="torchBtn" type="button" hidden>🔦</button>
+    <span id="zoomBtns"></span>
+    <button id="cameraBtn" type="button" hidden>⟳ камера</button>
+  </div>
+  <div id="camPlaceholder">
+    <button id="startBtn" type="button" class="primary">Включить камеру</button>
+    <p id="camHint">Камеру нужно разрешить один раз. Изображение никуда не передаётся.</p>
+  </div>
+</section>
+
+<section id="now" class="now idle">Наведите камеру на код</section>
+
+<section id="counters">
+  <div><b id="cBox">0</b><span>коробок</span></div>
+  <div><b id="cUnit">0</b><span>упаковок</span></div>
+  <div><b id="cOther">0</b><span>прочего</span></div>
+  <div><b id="cDup">0</b><span>повторов</span></div>
+</section>
+
+<section id="speed">
+  <span>кадр <b id="sFrame">—</b> мс</span>
+  <span>кадров в секунду <b id="sFps">—</b></span>
+  <span>между кодами <b id="sGap">—</b> с</span>
+</section>
+<p id="passLine" hidden></p>
+<p id="error" hidden></p>
+
+<nav id="actions">
+  <button id="stopBtn" type="button" hidden>Стоп</button>
+  <button id="passBtn" type="button">Второй проход</button>
+  <button id="reportBtn" type="button" class="primary">Отчёт</button>
+  <button id="settingsBtn" type="button">Настройки</button>
+  <button id="resetBtn" type="button">Сбросить</button>
+</nav>
+
+<ol id="list" reversed></ol>
+<p id="listEmpty">Здесь появится всё, что прочитала камера: коробки, упаковки и прочие коды.</p>
+
+<section id="reportPanel" class="panel" hidden>
+  <h2>Отчёт</h2>
+  <p>Скопируйте текст и пришлите его разработчику. Полных номеров и криптохвостов в нём нет.</p>
+  <textarea id="reportText" readonly rows="14"></textarea>
+  <div class="row">
+    <button id="copyBtn" type="button" class="primary">Скопировать</button>
+    <button id="shareBtn" type="button" hidden>Поделиться</button>
+    <button id="reportClose" type="button">Закрыть</button>
+  </div>
+  <p id="copyNote" hidden></p>
+</section>
+
+<section id="settingsPanel" class="panel" hidden>
+  <h2>Настройки</h2>
+  <label>Распознаватель
+    <select id="setDecoder">
+      <option value="auto">выбрать самому</option>
+      <option value="native">встроенный в телефон</option>
+      <option value="zxing">zxing</option>
+    </select>
+  </label>
+  <p id="nativeNote" class="note"></p>
+  <label>Разрешение камеры
+    <select id="setResolution">
+      <option value="720">1280×720</option>
+      <option value="1080">1920×1080</option>
+      <option value="max">наибольшее</option>
+    </select>
+  </label>
+  <label>Что распознавать
+    <select id="setRoi">
+      <option value="1">область в рамке</option>
+      <option value="0">весь кадр</option>
+    </select>
+  </label>
+  <label>Линейный код принимать
+    <select id="setConfirm">
+      <option value="1">с первого чтения</option>
+      <option value="2">со второго чтения</option>
+      <option value="3">с третьего чтения</option>
+    </select>
+  </label>
+  <label class="check"><input id="setHarder" type="checkbox"> усиленный поиск (zxing): медленнее, но читает трудные коды</label>
+  <label class="check"><input id="setExtra" type="checkbox"> читать штрих-код товара (EAN, ITF)</label>
+  <label class="check"><input id="setSound" type="checkbox"> звук</label>
+  <label class="check"><input id="setVibrate" type="checkbox"> вибрация</label>
+  <h3>Проверить фото</h3>
+  <p class="note">Снимок этикетки из галереи: стенд покажет, читается ли код и за сколько. В список он не попадёт.</p>
+  <input id="fileInput" type="file" accept="image/*">
+  <pre id="fileResult" hidden></pre>
+  <div class="row"><button id="settingsClose" type="button" class="primary">Готово</button></div>
+</section>
+
+<footer>
+  <p>Страница ничего никуда не отправляет: коды распознаются в самом телефоне. <span id="version"></span></p>
+</footer>
+
+<script type="module" src="stand.js"></script>
+</body>
+</html>
