@@ -60,16 +60,27 @@ function timelineLines(rows) {
   });
 }
 
-/** Когда кадров стало мало и что из испробованного помогло. */
+/** Промежутки между кадрами, в процентах. Виды — см. CameraSample.gaps. */
+const GAPS = [['1', '33 мс'], ['2', '67 мс'], ['3', '100 мс'], ['more', 'больше'], ['off', 'не кратно 33']];
+
+function gapsText(gaps) {
+  const total = gaps ? Object.values(gaps).reduce((sum, n) => sum + n, 0) : 0;
+  if (!total) return null;
+  return 'между кадрами: ' + GAPS.filter(([kind]) => gaps[kind]).map(([kind, label]) => `${label} — ${num(gaps[kind] * 100 / total)}%`).join(', ');
+}
+
+/** Когда кадров стало мало, как они при этом шли, что страница пробовала и что помогло. */
 function dropText(d, startHz) {
   const seen = [
     d.shotFps === null || d.shotFps === undefined ? null : `от камеры — ${fpsText(d.shotFps)}`,
-    d.stepMs ? `промежуток ${num(d.stepMs)} мс (${num(d.stepFrom)}–${num(d.stepTo)})` : null,
+    gapsText(d.gaps),
+    d.autoMs ? `выдержка телефона — ${num(d.autoMs, d.autoMs < 10 ? 1 : 0)} мс` : null,
     d.screenHz ? `экран обновляется ${num(d.screenHz)} ${plural(Math.round(d.screenHz), 'раз', 'раза', 'раз')} в секунду` + (startHz ? `, в начале — ${num(startHz)}` : '') : null,
-  ].filter(Boolean).join(', ');
-  const tried = d.tried.map((t) => `${t.name} — ${t.fps === null ? 'не вышло' : fpsText(t.fps)}`).join('; ');
+  ].filter(Boolean).join('; ');
+  const tried = d.tried.map((t) => `${t.name}${t.seen ? ` (${t.seen})` : ''} — ${t.fps === null ? 'не вышло' : fpsText(t.fps)}`).join('; ');
+  const end = d.helped ? `Помогло: ${d.helped}` + (d.heldMs ? `, ${d.holds ? 'держится' : 'продержалось'} ${num(d.heldMs / 1000)} с` : '') : 'Не помогло ничего';
   return ` — на ${num(d.atMs / 1000)}-й секунде: ${fpsText(d.fps)} вместо ${fpsText(d.best)}${seen && '; ' + seen}. ` +
-    (tried ? `${tried} — ${d.helped ? 'помогло' : 'не помогло'}` : 'Ничего испробовать не успела');
+    (tried ? `Пробовала: ${tried}. ${end}` : 'Ничего испробовать не успела');
 }
 
 function formatsOf(item) {
@@ -81,7 +92,7 @@ function formatsOf(item) {
  * @param {string} d.version версия стенда
  * @param {Date} d.when
  * @param {object} d.env среда: telegram ({platform, version} или null), userAgent, model, screen, cores, memory
- * @param {object|null} d.camera камера: label, width, height, fps, torch, zoom, focusModes
+ * @param {object|null} d.camera камера: label, width, height, fps, torch, zoom, focusModes, iso — если выдержку можно задать, most — наибольшая картинка
  * @param {object} d.decoder распознаватель: kind, version, initMs, source (откуда берётся кадр), canvasReason, nativeSupported, nativeReason
  * @param {object} d.settings настройки: roi, resolution, confirmReads, tryHarder
  * @param {{w: number, h: number}|null} d.area размер распознаваемой области в точках
@@ -90,7 +101,7 @@ function formatsOf(item) {
  * @param {{off: number, on: number, offMs: number, onMs: number}} [d.rate] итог CameraRate.summary(): что отдаёт сама камера
  * @param {import('../shared/camera-watch.js').Timeline} [d.line] ход сеанса
  * @param {number} [d.startHz] как часто обновлялся экран в начале работы
- * @param {object[]} [d.drops] когда кадров становилось мало: atMs, итог замера, screenHz, tried — что пробовали, helped
+ * @param {object[]} [d.drops] когда кадров становилось мало: atMs, итог замера, autoMs, screenHz, tried — что пробовали, helped, heldMs, holds
  * @param {{barPx: number[], boxSide: number[], unitSide: number[]}} [d.sizes] размеры прочитанных кодов в кадре
  * @param {import('../shared/scan-session.js').ScanSession} d.session
  * @param {number|null} d.firstReadMs время от включения камеры до первого принятого кода
@@ -111,6 +122,7 @@ export function buildReport(d) {
   if (env.screen) hw.push('экран ' + env.screen);
   if (env.cores) hw.push('ядер ' + env.cores);
   if (env.memory) hw.push('память ' + env.memory + ' ГБ');
+  if (env.battery) hw.push(`заряд ${num(env.battery.level * 100)}%` + (env.battery.charging ? ', заряжается' : ''));
   if (hw.length) lines.push('Устройство: ' + hw.join(', '));
 
   if (d.camera) {
@@ -122,6 +134,8 @@ export function buildReport(d) {
       ? `приближение ${num(c.zoom.min, 1)}–${num(c.zoom.max, 1)}` + (c.zoomNow ? ` (сейчас ${num(c.zoomNow, 1)})` : '')
       : 'приближения нет');
     parts.push(c.focusModes && c.focusModes.length ? 'фокус: ' + c.focusModes.join('/') : 'фокус не управляется');
+    parts.push(c.iso ? `выдержку задать можно (ISO ${num(c.iso.min)}–${num(c.iso.max)})` : 'выдержку задать нельзя');
+    if (c.most) parts.push(`умеет до ${c.most.width}×${c.most.height}` + (c.most.fps ? ` и до ${num(c.most.fps)} к/с` : ''));
     lines.push('Камера: ' + parts.join(', ') + (c.label ? ` («${c.label}»)` : ''));
     if (c.count > 1) lines.push(`Камер у телефона: ${c.count}, выбрана №${c.index + 1}`);
   } else {
@@ -169,10 +183,14 @@ export function buildReport(d) {
     rate.on ? `с фонариком — ${num(rate.on, 1)} (за ${num(rate.onMs / 1000)} с)` : null,
   ].filter(Boolean);
   lines.push('Камера отдаёт кадров в секунду: ' + (rates.join(', ') || 'не измерено'));
+  if (d.line && d.line.first.length) {
+    lines.push('Кадров в каждую из первых секунд: ' + d.line.first.map((n) => num(n)).join(' '));
+  }
   if (d.drops && d.drops.length) {
-    const shown = d.drops.slice(-2);
+    // В первый раз страница пробует всё, а последний показывает, чем кончилось.
+    const shown = d.drops.length > 2 ? [d.drops[0], d.drops[d.drops.length - 1]] : d.drops;
     lines.push(`Кадров становилось мало — ${d.drops.length} ${plural(d.drops.length, 'раз', 'раза', 'раз')}` +
-      (shown.length < d.drops.length ? `, последние ${shown.length}:` : ':'), ...shown.map((x) => dropText(x, d.startHz)));
+      (shown.length < d.drops.length ? ', первый и последний:' : ':'), ...shown.map((x) => dropText(x, d.startHz)));
   }
 
   const sz = d.sizes || {};

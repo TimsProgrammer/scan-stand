@@ -7,10 +7,10 @@
 import { maskKey, kindLabel, formatLabel, expiryLabel, parseScan, isLinearFormat, formatId } from '../shared/scan-core.js';
 import { ScanSession, FrameStats, CameraRate, median } from '../shared/scan-session.js';
 import { probeNative, NativeDecoder, ZxingDecoder, computeArea } from '../shared/decoders.js';
-import { CameraSample, DropWatch, Timeline } from '../shared/camera-watch.js';
+import { CameraSample, DropWatch, OwnExposure, Timeline } from '../shared/camera-watch.js';
 import { buildReport, num } from './report.js';
 
-const VERSION = '0.5';
+const VERSION = '0.6';
 /** Свои файлы страницы: когда выходит новая версия, они берутся заново все сразу. */
 const PAGE_FILES = [
   './', 'stand.css', 'stand.js', 'report.js', '../shared/scan-core.js', '../shared/scan-session.js', '../shared/decoders.js',
@@ -21,7 +21,7 @@ const $ = (id) => document.getElementById(id);
 const DEFAULT_SETTINGS = {
   decoder: 'zxing', resolution: '1080', roi: true, confirmReads: 2, tryHarder: true, extra: true, sound: true, vibrate: true,
 };
-const RESOLUTIONS = { 720: [1280, 720], 1080: [1920, 1080], max: [3840, 2160] };
+const RESOLUTIONS = { 720: [1280, 720], 1080: [1920, 1080], 1440: [1920, 1440], max: [3840, 2160] };
 
 /** Распознаём не чаще 16 раз в секунду: чтению этого хватает, а телефон греется меньше. */
 const READ_GAP_MS = 60;
@@ -29,32 +29,43 @@ const RARE_READ_GAP_MS = 200;
 /** Насколько темнее просим снимать: вчетверо. Выдержка короче — кадров больше, если мешает темнота. */
 const DARKER = -2;
 /** Средство начинает действовать; потом — замер. */
-const SETTLE_MS = 1000;
-const MEASURE_MS = 2000;
-/** Во столько раз больше кадров — значит, помогло. */
+const SETTLE_MS = 1500;
+/** Включённая заново камера первые 4 секунды снимает хорошо в любом случае (Xiaomi 14) — этим секундам не верим. */
+const FRESH_MS = 5000;
+const MEASURE_MS = 3000;
+/** Во столько раз больше кадров — значит, помогло. Почти столько, сколько было вначале, — искать дальше незачем. */
 const BETTER = 1.5;
-/** Ничего не помогло — следующая попытка через минуту, потом через две, четыре: дело, видимо, в самом телефоне. */
-const REST_MS = 60000;
+const ENOUGH = 0.8;
+/** Помогло меньше чем на минуту — это не средство. */
+const HOLD_MS = 60000;
+/** Ничего не помогло — следующая попытка через 3 минуты, потом через 6, 12: дело, видимо, в самом телефоне. */
+const REST_MS = 180000;
+
+/** Другой размер картинки. Телефон такого не даёт — средство не подошло. */
+const sizeRemedy = (size, name) => ({
+  name,
+  size,
+  fits: () => state.size !== size,
+  on: async () => {
+    const before = pictureSize();
+    await askSize(size);
+    if (pictureSize() === before) throw new Error('такой картинки у камеры нет');
+  },
+  off: () => askSize(usualSize()),
+  seen: pictureSize,
+});
 
 /**
- * Что делать, когда кадров стало мало. Почему телефон через несколько минут отдаёт их всё реже, на компьютере не узнать.
- * Поэтому страница пробует средства по одному, оставляет то, которое помогло, и всё это пишет в отчёт.
- * on — применить, off — вернуть как было (нет — средство разовое), fits — есть ли смысл пробовать.
+ * Что делать, когда кадров стало мало. Их недодаёт сама камера, а у страницы на неё два настоящих рычага: выдержка и
+ * размер картинки. Страница пробует средства по одному, оставляет лучшее и всё это пишет в отчёт.
+ * on — применить, off — вернуть как было (нет — средство разовое), fits — есть ли смысл пробовать, seen — что получилось,
+ * works — годится ли с ним кадр.
  */
 const REMEDIES = [
   {
-    name: 'чаще обновлять экран',
-    fits: (d) => d.screenHz < 45,
-    on: () => el.cam.classList.add('lively'),
-    off: () => el.cam.classList.remove('lively'),
-  },
-  {
-    name: 'распознавать реже',
-    on: () => { state.readGap = RARE_READ_GAP_MS; },
-    off: () => { state.readGap = READ_GAP_MS; },
-  },
-  {
     name: 'включить камеру заново',
+    // Только если картинка замерла: когда кадров мало, перезапуск помогает на 4 секунды.
+    fits: (d) => d.fps === 0,
     on: async () => {
       const size = state.size;
       await askSize(size === '720' ? '1080' : '720');
@@ -62,16 +73,38 @@ const REMEDIES = [
     },
   },
   {
-    name: 'снимать темнее',
-    fits: () => !!state.caps.exposureCompensation,
-    on: () => askDarker(Math.max(DARKER, state.caps.exposureCompensation.min)),
-    off: () => askDarker(0),
+    name: 'чаще обновлять экран',
+    fits: (d) => d.screenHz < 45,
+    on: () => el.cam.classList.add('lively'),
+    off: () => el.cam.classList.remove('lively'),
   },
   {
-    name: 'уменьшить картинку до 1280×720',
-    fits: () => state.settings.resolution !== '720',
-    on: () => askSize('720'),
-    off: () => askSize(state.settings.resolution),
+    name: 'своя выдержка',
+    // Яркость кадра сообщает только наш распознаватель, а без неё выдержку не подобрать.
+    fits: () => state.decoderInfo.kind === 'zxing' && OwnExposure.fits(state.caps),
+    on: () => askExposure(new OwnExposure(state.caps)),
+    off: () => askExposure(null),
+    seen: () => {
+      const { exposureTime, iso } = state.own.setting();
+      return `${num(exposureTime / 10, exposureTime < 100 ? 1 : 0)} мс, ISO ${iso}, яркость ${state.white}`;
+    },
+    // Кадров много, но они чёрные — телефон ручную выдержку не выполнил.
+    works: () => state.white >= 80,
+  },
+  // Chrome на Android всегда просит стабилизировать картинку, а это тяжёлая работа над каждым кадром. Обещана она только
+  // до 1920×1080 — картинка крупнее может обойтись без неё. Этикетка в ней того же размера.
+  sizeRemedy('1440', 'картинка 1920×1440'),
+  sizeRemedy('720', 'картинка 1280×720'),
+  {
+    name: 'распознавать реже',
+    on: () => { state.readGap = RARE_READ_GAP_MS; },
+    off: () => { state.readGap = READ_GAP_MS; },
+  },
+  {
+    name: 'снимать темнее',
+    fits: () => !!state.caps.exposureCompensation && !OwnExposure.fits(state.caps),
+    on: () => askDarker(Math.max(DARKER, state.caps.exposureCompensation.min)),
+    off: () => askDarker(0),
   },
 ];
 
@@ -110,9 +143,11 @@ const state = {
   drops: [],
   /** Сейчас подбирается средство: { sample }. */
   rescue: null,
-  /** Средства, которые действуют сейчас, и то, что помогло последним. */
+  /** Средства, которые действуют сейчас; то, что помогло последним, и с какого времени оно держится; и те, что не держатся. */
   active: new Set(),
   helped: null,
+  kept: null,
+  useless: new Set(),
   /** Ничего не помогло: сколько раз подряд и до какого времени больше не пробуем. */
   failures: 0,
   restUntil: 0,
@@ -120,6 +155,16 @@ const state = {
   size: '',
   /** Насколько темнее обычного просим снимать; null — ни разу не просили, и камеру не трогаем. */
   darker: null,
+  /** Своя выдержка; кто распоряжается выдержкой — manual (страница), continuous (телефон), null — ни разу не просили. */
+  own: null,
+  exposureMode: null,
+  /** Новые числа выдержки ещё в пути. */
+  ownBusy: false,
+  /** Яркость светлого в последнем разобранном кадре, 0–255. */
+  white: 0,
+  /** Когда камера включилась в последний раз и посылали ли ей с тех пор настройки. */
+  freshAt: 0,
+  sent: false,
   readGap: READ_GAP_MS,
   nextReadAt: 0,
   /** Номер последнего показанного кадра и сколько кадров разобрано. */
@@ -383,6 +428,7 @@ async function startCamera() {
     forgetRemedies();
     state.stream = stream;
     state.track = stream.getVideoTracks()[0];
+    state.sent = false;
     state.track.addEventListener('ended', () => { if (state.stream === stream) pauseScanning('Камера отключилась.'); });
     el.video.srcObject = stream;
     await el.video.play();
@@ -472,16 +518,52 @@ function hasZoom(caps) {
  * телефон, получив одну только настройку, вправе сбросить остальные. Своим набором — потому что набор,
  * который телефон выполнить не может, он молча пропускает целиком.
  */
-async function applyCameraSettings() {
+async function applyCameraSettings(force = false) {
   const track = state.track;
   if (!track || !track.applyConstraints) return;
   const caps = state.caps || {};
+  const focus = Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous');
+  // Непрерывный фокус без фонарика и приближения у камеры и так. Зря её не просим: после первой же просьбы Chrome на
+  // Android перестаёт сообщать, с какой выдержкой она снимает (см. autoExposure).
+  const usual = !state.torchOn && !state.zoom && state.darker === null && !state.exposureMode &&
+    (!focus || track.getSettings().focusMode === 'continuous');
+  if (usual && !state.sent && !force) return;
   const sets = [];
-  if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) sets.push({ focusMode: 'continuous' });
+  if (focus) sets.push({ focusMode: 'continuous' });
   if (hasZoom(caps) && state.zoom) sets.push({ zoom: state.zoom });
   if (caps.torch) sets.push({ torch: state.torchOn });
   if (state.darker !== null && caps.exposureCompensation) sets.push({ exposureCompensation: state.darker });
-  if (sets.length) await track.applyConstraints({ advanced: sets });
+  if (state.exposureMode) sets.push({ exposureMode: state.exposureMode, ...(state.own ? state.own.setting() : {}) });
+  if (!sets.length) return;
+  state.sent = true;
+  await track.applyConstraints({ advanced: sets });
+}
+
+/** Выдержкой распоряжается страница (own) или снова сам телефон (null). */
+async function askExposure(own) {
+  state.own = own;
+  state.exposureMode = own ? 'manual' : 'continuous';
+  await applyCameraSettings();
+}
+
+/** Кадр разобран. Со своей выдержкой за яркостью следит страница. */
+function keepBright(white) {
+  if (white === undefined) return;
+  state.white = white;
+  if (!state.own || state.ownBusy || !state.own.seen(white, state.presented)) return;
+  state.ownBusy = true;
+  applyCameraSettings().catch(() => { /* останется прежняя выдержка */ }).finally(() => { state.ownBusy = false; });
+}
+
+/**
+ * С какой выдержкой снимает автоматика телефона, мс. Кадров мало, а выдержка короткая — дело не в свете. Верный ответ
+ * Chrome на Android даёт один раз после включения камеры: на первую посланную ей настройку.
+ */
+async function autoExposure() {
+  if (state.sent || !state.caps.exposureTime) return null;
+  await applyCameraSettings(true);
+  const { exposureTime } = state.track.getSettings();
+  return state.sent && exposureTime > 0 ? exposureTime / 10 : null;
 }
 
 /** Снимаем темнее — показываем как обычно: человеку нужно видеть, куда он навёл. Распознаватель берёт сам кадр, а не экран. */
@@ -497,9 +579,39 @@ async function askDarker(level) {
  */
 async function askSize(resolution) {
   state.size = resolution;
-  await state.track.applyConstraints(wantedSize(resolution));
-  // Запущенная заново камера не помнит ни фонарика, ни приближения.
+  // Только из размеров, которые камера снимает сама: иначе браузер взял бы кадр побольше и ужимал его.
+  const wanted = { ...wantedSize(resolution), resizeMode: { exact: 'none' } };
+  if (resolution === '1440') {
+    // Нет ровно такого — подойдёт соседний, но не 1920×1080 и не кадр в 12 мегапикселей.
+    Object.assign(wanted.width, { max: 2600 });
+    Object.assign(wanted.height, { min: 1200, max: 1600 });
+  }
+  await state.track.applyConstraints(wanted);
+  // Запущенная заново камера не помнит ни фонарика, ни приближения, ни выдержки.
+  state.freshAt = performance.now();
+  state.sent = false;
   await applyCameraSettings();
+}
+
+/** Какой размер вернуть после неудачной пробы: тот, что уже помог, или обычный. */
+function usualSize() {
+  const kept = [...state.active].find((r) => r.size);
+  return kept ? kept.size : state.settings.resolution;
+}
+
+function pictureSize() {
+  const { width, height } = state.track.getSettings();
+  return `${width}×${height}`;
+}
+
+/**
+ * Кадр 4:3 захватывает вокруг этикетки больше, чем привычный 16:9. Показываем и читаем ту же середину: этикетка на экране
+ * прежнего размера, а лишнего телефон не разбирает.
+ */
+function fitView() {
+  const { videoWidth: w, videoHeight: h } = el.video;
+  const wider = state.size === '1440' && w && h ? (16 / 9) * Math.min(w, h) / Math.max(w, h) : 1;
+  el.cam.style.setProperty('--view', Math.max(1, wider).toFixed(3));
 }
 
 function renderCameraControls() {
@@ -577,6 +689,11 @@ function releaseWakeLock() {
 function forgetRemedies() {
   state.watch.reset();
   state.active.clear();
+  state.useless.clear();
+  state.kept = null;
+  state.own = null;
+  state.exposureMode = null;
+  state.ownBusy = false;
   state.failures = 0;
   state.restUntil = 0;
   state.size = state.settings.resolution;
@@ -608,7 +725,7 @@ function screenRate() {
   });
 }
 
-/** Кадров стало мало: пробуем средства по одному, пока какое-нибудь не поможет. Сканирование при этом идёт. */
+/** Кадров стало мало: пробуем средства по одному и оставляем лучшее. Сканирование при этом идёт. */
 async function rescue(drop) {
   const run = { sample: new CameraSample() };
   // Камеру выключили — дальше пробовать не на чем; включат — она начнёт с обычных настроек.
@@ -625,40 +742,55 @@ async function rescue(drop) {
     }
   };
   state.rescue = run;
-  const entry = { atMs: state.line.activeMs, ...drop, tried: [], helped: false };
+  const entry = { atMs: state.line.activeMs, ...drop, tried: [], helped: '' };
   state.drops.push(entry);
   state.line.mark('мало кадров');
   const said = `Камера стала отдавать меньше кадров: ${num(drop.fps)} в секунду.`;
   note(said + ' Ищу, что поможет, — сканируйте дальше.');
+  await attempt(async () => { entry.autoMs = await autoExposure(); });
   entry.screenHz = await screenRate();
-  const usable = REMEDIES.filter((r) => !state.active.has(r) && (!r.fits || r.fits(entry)));
+  if (state.kept) await letGo(state.kept, attempt);
+  const usable = REMEDIES.filter((r) => !state.active.has(r) && !state.useless.has(r) && (!r.fits || r.fits(entry)));
   // Помогло в прошлый раз — начинаем с этого.
   usable.sort((a, b) => (b === state.helped) - (a === state.helped));
-  for (const r of usable) {
+  let best = null;
+  for (const [i, r] of usable.entries()) {
     if (!alive()) return;
     note(`${said} Пробую: ${r.name}. Сканируйте дальше.`);
-    const applied = await attempt(async () => r.on());
-    if (applied) {
-      await sleep(SETTLE_MS);
+    let fps = null;
+    if (await attempt(async () => r.on())) {
+      // Камеру мог перезапустить и возврат прежнего размера после неудачной пробы.
+      await sleep(Math.max(SETTLE_MS, state.freshAt + FRESH_MS - performance.now()));
       run.sample.restart();
       await sleep(MEASURE_MS);
+      fps = run.sample.summary(performance.now()).fps;
     }
     if (!alive()) return;
-    const fps = applied ? run.sample.summary(performance.now()).fps : null;
-    entry.helped = fps !== null && fps >= Math.max(drop.fps * BETTER, 5);
-    entry.tried.push({ name: r.name, fps });
-    if (entry.helped) {
-      if (r.off) state.active.add(r);
-      state.helped = r;
-      state.line.mark('помогло');
-      note(`Помогло: ${r.name}. Кадров в секунду — ${num(fps)}.`, 6000);
+    entry.tried.push({ name: r.name, fps, seen: fps !== null && r.seen ? r.seen() : '' });
+    const better = fps !== null && fps >= Math.max(drop.fps * BETTER, 5) && (!r.works || r.works());
+    if (better && (!best || fps > best.fps)) best = { remedy: r, fps, on: false };
+    if (better && fps >= drop.best * ENOUGH) {
+      best.on = true;
       break;
     }
-    if (r.off) await attempt(async () => r.off());
+    // Следом пробуем другой размер — возвращаться к обычному незачем: это лишний перезапуск камеры.
+    const next = usable[i + 1];
+    if (r.off && !(r.size && next && next.size)) await attempt(async () => r.off());
   }
+  if (best && !best.on && alive() && !await attempt(async () => best.remedy.on())) best = null;
   if (!alive()) return;
-  if (entry.helped) {
+  if (best) {
+    const { remedy, fps } = best;
+    if (remedy.size) for (const r of state.active) if (r.size) state.active.delete(r);
+    if (remedy.off) state.active.add(remedy);
+    state.helped = remedy;
+    state.kept = { remedy, entry, since: performance.now() };
     state.failures = 0;
+    entry.helped = remedy.name;
+    // Теперь «мало» — это меньше, чем с найденным средством.
+    state.watch.best = fps;
+    state.line.mark('помогло');
+    note(`Помогло: ${remedy.name}. Кадров в секунду — ${num(fps)}.`, 6000);
   } else {
     const rest = REST_MS * 2 ** state.failures++;
     state.restUntil = performance.now() + rest;
@@ -666,6 +798,16 @@ async function rescue(drop) {
   }
   state.rescue = null;
   state.watch.pause();
+}
+
+/** Кадров снова мало, хотя средство найдено. Продержалось оно меньше минуты — больше к нему не возвращаемся. */
+async function letGo({ remedy, entry, since }, attempt) {
+  state.kept = null;
+  entry.heldMs = performance.now() - since;
+  if (entry.heldMs >= HOLD_MS) return;
+  state.useless.add(remedy);
+  state.active.delete(remedy);
+  if (remedy.off) await attempt(async () => remedy.off());
 }
 
 /** Очередной кадр камеры, дошедший до страницы. */
@@ -717,6 +859,7 @@ async function tick(loop, meta) {
     state.source = out.source;
     state.read++;
     state.line.decoded(out.ms, out.results.length ? out.white : undefined);
+    keepBright(out.white);
     state.frames.frame(out.ms, out.results.length, now, out.parts, state.rate.recentFps());
     state.decodeErrors = 0;
     handleResults(out.results, area, now);
@@ -1000,6 +1143,11 @@ async function environment() {
       env.model = [hi.model, hi.platform, hi.platformVersion].filter(Boolean).join(', ');
     }
   } catch { /* модель телефона узнать не дали */ }
+  try {
+    // На исходе заряда телефон экономит, и камера может работать медленнее.
+    const { level, charging } = await navigator.getBattery();
+    env.battery = { level, charging };
+  } catch { /* заряд узнать не дали */ }
   return env;
 }
 
@@ -1017,6 +1165,8 @@ function cameraInfo() {
     zoom: hasZoom(caps) ? { min: caps.zoom.min, max: caps.zoom.max } : null,
     zoomNow: hasZoom(caps) ? (typeof s.zoom === 'number' ? s.zoom : state.zoom || null) : null,
     focusModes: Array.isArray(caps.focusMode) ? caps.focusMode : [],
+    iso: OwnExposure.fits(caps) ? { min: caps.iso.min, max: caps.iso.max } : null,
+    most: caps.width && caps.height ? { width: caps.width.max, height: caps.height.max, fps: caps.frameRate ? caps.frameRate.max : 0 } : null,
     count: state.cameras.length,
     index: Math.max(0, state.cameraIndex),
   };
@@ -1040,7 +1190,8 @@ async function makeReport() {
     rate: state.rate.summary(),
     line: state.line,
     startHz: state.startHz,
-    drops: state.drops,
+    // Средство, которое ещё держится: сколько — известно только сейчас.
+    drops: state.drops.map((x) => (state.kept && state.kept.entry === x ? { ...x, heldMs: performance.now() - state.kept.since, holds: true } : x)),
     sizes: state.sizes,
     session: state.session,
     firstReadMs: state.firstReadMs,
@@ -1174,6 +1325,7 @@ function wire() {
     state.lastCamera = cameraInfo();
     pauseScanning();
   });
+  el.video.addEventListener('resize', fitView);
   el.torchBtn.addEventListener('click', toggleTorch);
   el.cameraBtn.addEventListener('click', nextCamera);
   el.reportBtn.addEventListener('click', openReport);

@@ -1,10 +1,15 @@
-// Камера, которая устаёт. На складе (Xiaomi 14, 24.12.2026) первые минуты кадров достаточно, а потом телефон отдаёт их
-// всё реже. Здесь — как это заметить, как измерить, помогло ли средство, и как записать ход сеанса.
+// Камера, которая устаёт. На складе (Xiaomi 14, 24.12.2026) телефон через 4 секунды после включения камеры начинает
+// отдавать втрое меньше кадров. Здесь — как это заметить, как измерить, помогло ли средство, как снимать со своей
+// выдержкой и как записать ход сеанса.
 
 const at = (sorted, p) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))] : 0);
 const ascending = (list) => [...list].sort((a, b) => a - b);
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 
-/** Замер камеры: сколько кадров доходит до страницы, сколько их было у камеры и ровно ли они идут. */
+/** Матрица телефона снимает 30 кадров в секунду. */
+const FRAME_MS = 1000 / 30;
+
+/** Замер камеры: сколько кадров доходит до страницы, сколько их было у камеры и через сколько они приходят. */
 export class CameraSample {
   constructor() {
     this.restart();
@@ -30,19 +35,78 @@ export class CameraSample {
       this.steps = [];
       return;
     }
-    // Промежуток между соседними кадрами: ровный — столько снимает камера, рваный — кадры теряются по дороге.
     if (presented === prev.presented + 1 && mediaTime > prev.mediaTime) this.steps.push((mediaTime - prev.mediaTime) * 1000);
   }
 
   /** @param {number} now конец замера: если под конец кадров не было, это тоже время */
   summary(now) {
     const ms = this.first ? now - this.first.now : 0;
-    const steps = ascending(this.steps);
     const rate = (name) => (ms >= 500 ? Math.max(0, this.last[name] - this.first[name]) * 1000 / ms : 0);
-    return {
-      ms, fps: rate('presented'), shotFps: this.first && this.first.shot !== undefined ? rate('shot') : null,
-      stepMs: at(steps, 0.5), stepFrom: at(steps, 0.1), stepTo: at(steps, 0.9),
-    };
+    return { ms, fps: rate('presented'), shotFps: this.first && this.first.shot !== undefined ? rate('shot') : null, gaps: this.gaps() };
+  }
+
+  /**
+   * Промежутки между соседними кадрами: сколько их каких. Кратны 33 мс (1, 2, 3, more — больше) — матрица снимает как
+   * обычно, а телефон отдаёт не все снимки. Прочие (off) — сама съёмка стала дольше: например, не хватает света.
+   */
+  gaps() {
+    const out = { 1: 0, 2: 0, 3: 0, more: 0, off: 0 };
+    for (const ms of this.steps) {
+      const n = Math.max(1, Math.round(ms / FRAME_MS));
+      if (Math.abs(ms - n * FRAME_MS) > 4) out.off++;
+      else out[n > 3 ? 'more' : n]++;
+    }
+    return out;
+  }
+}
+
+/**
+ * Своя выдержка вместо автоматики телефона. Снимать реже автоматика вправе, а с выдержкой, заданной вручную, камера
+ * снимает ровно. Зато и яркость теперь держит страница: по светлому в кадре, то есть по самой этикетке.
+ * Единицы — как у камеры в браузере: выдержка в десятых долях миллисекунды.
+ */
+export class OwnExposure {
+  /** Даёт ли телефон задать выдержку. @param {object} caps track.getCapabilities() */
+  static fits(caps) {
+    const { exposureMode, exposureTime, iso } = caps || {};
+    return !!(Array.isArray(exposureMode) && exposureMode.includes('manual') && exposureTime && exposureTime.max >= 300 && iso && iso.max > iso.min);
+  }
+
+  constructor(caps) {
+    this.time = caps.exposureTime;
+    this.iso = { min: Math.max(1, caps.iso.min), max: Math.min(6400, caps.iso.max) };
+    /** Сколько света собираем: миллисекунды × ISO. Начинаем с обычного освещения в помещении. */
+    this.light = 8000;
+    this.changedAt = -Infinity;
+  }
+
+  /** Что просить у камеры. */
+  setting() {
+    // Лампы мигают 100 раз в секунду: выдержка в целое число миганий полос на кадре не оставляет. Темно — 20 и 30 мс;
+    // дольше 33 нельзя: не выйдет 30 кадров в секунду.
+    let ms = 10;
+    while (ms < 30 && this.light / ms > Math.min(1600, this.iso.max)) ms += 10;
+    const iso = clamp(this.light / ms, this.iso.min, this.iso.max);
+    // Света слишком много и для самого малого ISO — короче выдержка.
+    if (this.light < ms * iso) ms = this.light / iso;
+    return { exposureTime: clamp(Math.round(ms * 10), Math.max(1, this.time.min), this.time.max), iso: Math.round(iso) };
+  }
+
+  /**
+   * Разобран очередной кадр.
+   * @param {number} white яркость светлого в нём, 0–255
+   * @param {number} presented номер кадра камеры: новая выдержка видна только через несколько кадров
+   * @returns {boolean} пора послать камере новые числа
+   */
+  seen(white, presented) {
+    if (presented - this.changedAt < 8 || (white >= 170 && white <= 230)) return false;
+    // Белее белого не бывает: насколько пересвечено, не узнать — убавляем вдвое.
+    const change = white >= 250 ? 0.5 : clamp((200 / Math.max(white, 1)) ** 2.2, 0.25, 4);
+    const light = clamp(this.light * change, this.iso.min * Math.max(1, this.time.min) / 10, this.iso.max * 30);
+    if (Math.abs(light / this.light - 1) < 0.05) return false;
+    this.light = light;
+    this.changedAt = presented;
+    return true;
   }
 }
 
@@ -104,6 +168,8 @@ export class Timeline {
 
   reset() {
     this.rows = [];
+    /** Кадров от камеры в каждую из первых секунд: виден сам миг, когда их становится меньше. */
+    this.first = [];
     /** Сколько камера проработала; паузы не в счёт. */
     this.activeMs = 0;
     this.pause();
@@ -127,11 +193,14 @@ export class Timeline {
     // Счёт пошёл сначала — камеру включили заново; секунда растянулась — страницу усыпили.
     if (counters.came < prev.came || counters.read < prev.read || ms > 5000) return;
     const row = this.row();
+    // Снятое на запуске доходит до страницы пачкой — по дошедшим вышло бы, что камера сначала снимала быстрее.
+    const from = counters.shot >= prev.shot ? 'shot' : 'came';
+    if (this.first.length < 12) this.first.push((counters[from] - prev[from]) * 1000 / ms);
     this.activeMs += ms;
     row.ms += ms;
     row.came += counters.came - prev.came;
     row.read += counters.read - prev.read;
-    if (counters.shot >= prev.shot) {
+    if (from === 'shot') {
       row.shot += counters.shot - prev.shot;
       row.shotMs += ms;
     }
