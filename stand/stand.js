@@ -6,27 +6,28 @@
 
 import { maskKey, kindLabel, formatLabel, expiryLabel, parseScan, isLinearFormat, formatId } from '../shared/scan-core.js';
 import { ScanSession, FrameStats, CameraRate, median } from '../shared/scan-session.js';
-import { probeNative, NativeDecoder, ZxingDecoder, chooseDecoder } from '../shared/decoders.js';
+import { probeNative, NativeDecoder, ZxingDecoder, computeArea } from '../shared/decoders.js';
 import { buildReport, num } from './report.js';
 
-const VERSION = '0.2';
+const VERSION = '0.3';
+/** Свои файлы страницы: когда выходит новая версия, они берутся заново все сразу. */
+const PAGE_FILES = [
+  './', 'stand.css', 'stand.js', 'report.js', '../shared/scan-core.js', '../shared/scan-session.js', '../shared/decoders.js',
+  '../shared/decoder-worker.js', '../shared/stripes.js',
+];
 const $ = (id) => document.getElementById(id);
 
 const DEFAULT_SETTINGS = {
-  decoder: 'auto', resolution: '1080', roi: true, confirmReads: 2, tryHarder: true, extra: true, sound: true, vibrate: true,
+  decoder: 'zxing', resolution: '1080', roi: true, confirmReads: 2, tryHarder: true, extra: true, sound: true, vibrate: true,
 };
-/** Больше этого точек в кадр распознавания не берём: дальше скорость падает, а коды читаются не лучше. */
-const MAX_AREA_PIXELS = 3_000_000;
 const RESOLUTIONS = { 720: [1280, 720], 1080: [1920, 1080], max: [3840, 2160] };
-/** Камера просит 30 кадров в секунду. Если отдаёт меньше этого числа, ей, скорее всего, не хватает света. */
-const LOW_CAMERA_FPS = 15;
 
 const el = {
   cam: $('cam'), video: $('video'), overlay: $('overlay'), guide: $('guide'), camControls: $('camControls'),
   torchBtn: $('torchBtn'), zoomBtns: $('zoomBtns'), cameraBtn: $('cameraBtn'), placeholder: $('camPlaceholder'),
   startBtn: $('startBtn'), camHint: $('camHint'), now: $('now'), env: $('env'), error: $('error'),
   cBox: $('cBox'), cUnit: $('cUnit'), cOther: $('cOther'), cDup: $('cDup'),
-  sFrame: $('sFrame'), sFps: $('sFps'), sGap: $('sGap'), lightHint: $('lightHint'), passLine: $('passLine'),
+  sFrame: $('sFrame'), sFps: $('sFps'), sGap: $('sGap'), passLine: $('passLine'),
   stopBtn: $('stopBtn'), passBtn: $('passBtn'), reportBtn: $('reportBtn'), settingsBtn: $('settingsBtn'),
   resetBtn: $('resetBtn'), list: $('list'), listEmpty: $('listEmpty'),
   reportPanel: $('reportPanel'), reportText: $('reportText'), copyBtn: $('copyBtn'), shareBtn: $('shareBtn'),
@@ -35,6 +36,7 @@ const el = {
   setResolution: $('setResolution'), setRoi: $('setRoi'), setConfirm: $('setConfirm'), setHarder: $('setHarder'),
   setExtra: $('setExtra'), setSound: $('setSound'), setVibrate: $('setVibrate'), settingsClose: $('settingsClose'),
   fileInput: $('fileInput'), fileResult: $('fileResult'), version: $('version'),
+  updateBar: $('updateBar'), updateText: $('updateText'), updateBtn: $('updateBtn'),
 };
 
 const state = {
@@ -42,16 +44,15 @@ const state = {
   session: null,
   frames: new FrameStats(),
   rate: new CameraRate(),
-  /** Сколько секунд подряд камера отдаёт мало кадров. */
-  darkSeconds: 0,
-  innerTimes: [],
-  /** Кадр целиком: копирование картинки с камеры и распознавание. */
-  wholeTimes: [],
+  /** Сколько раз страница замирала: основной поток был занят дольше 50 мс подряд. null — браузер этого не измеряет. */
+  stalls: null,
   /** Размер кодов в кадре, каким его видит распознаватель: по нему понятно, хватает ли камере разрешения. */
   sizes: { barPx: [], boxSide: [], unitSide: [] },
-  native: { available: false, supported: [], reason: 'не проверялся' },
+  native: { supported: [], reason: 'не проверялся' },
   decoder: null,
   decoderInfo: { kind: '', version: '', initMs: 0 },
+  /** Откуда берётся кадр: вид кадра видео или «холст». */
+  source: '',
   stream: null,
   track: null,
   caps: {},
@@ -70,20 +71,22 @@ const state = {
 };
 state.session = new ScanSession({ confirmReads: state.settings.confirmReads });
 
-const frame = { canvas: document.createElement('canvas'), ctx: null };
-frame.ctx = frame.canvas.getContext('2d', { willReadFrequently: true });
 const rows = new Map();
 let idleTimer = 0;
 let flashTimer = 0;
 let lastBadSignalAt = 0;
 let audio = null;
 let wakeLock = null;
+let building = null;
 
 // ---------- настройки ----------
 
 function loadSettings() {
   try {
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem('stand.settings') || '{}') };
+    const saved = { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem('stand.settings') || '{}') };
+    // До версии 0.3 распознаватель можно было «выбрать самому», и на Android это был встроенный.
+    if (saved.decoder === 'auto') saved.decoder = 'zxing';
+    return saved;
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
@@ -215,22 +218,23 @@ function wantedFormats() {
   return ['datamatrix', 'code128'].concat(state.settings.extra ? ['ean13', 'ean8', 'itf'] : []);
 }
 
+/** Запуск длится около секунды. Кто просит распознаватель в это время, ждёт тот же запуск, а не начинает второй. */
+function ensureDecoder(rebuild = false) {
+  if (building) return rebuild ? building.catch(() => {}).then(() => ensureDecoder(true)) : building;
+  if (state.decoder && !rebuild) return Promise.resolve();
+  building = buildDecoder().finally(() => { building = null; });
+  return building;
+}
+
 async function buildDecoder() {
   if (state.decoder) state.decoder.dispose();
   state.decoder = null;
   const formats = wantedFormats();
-  let decoder = null;
-  if (chooseDecoder(state.settings.decoder, state.native) === 'native') {
-    try {
-      decoder = new NativeDecoder(formats, state.native.supported);
-    } catch { decoder = null; }
-  }
-  if (!decoder) {
-    decoder = new ZxingDecoder(formats, {
-      tryHarder: state.settings.tryHarder,
-      workerUrl: new URL('../shared/decoder-worker.js', import.meta.url).href,
-    });
-  }
+  const native = state.settings.decoder === 'native' && NativeDecoder.usable(state.native.supported);
+  const decoder = native ? new NativeDecoder(formats, state.native.supported) : new ZxingDecoder(formats, {
+    tryHarder: state.settings.tryHarder,
+    workerUrl: new URL('../shared/decoder-worker.js', import.meta.url).href,
+  });
   const info = await decoder.ready();
   state.decoder = decoder;
   state.decoderInfo = { kind: decoder.kind, version: info.version, initMs: info.ms };
@@ -275,7 +279,7 @@ async function startCamera() {
   el.camHint.textContent = 'Включаю камеру…';
   try {
     stopStream();
-    if (!state.decoder) await buildDecoder();
+    await ensureDecoder();
     const stream = await openStream();
     state.stream = stream;
     state.track = stream.getVideoTracks()[0];
@@ -308,6 +312,8 @@ async function startCamera() {
 
 function stopStream() {
   state.running = false;
+  state.frames.pause();
+  state.rate.pause();
   if (state.stream) for (const t of state.stream.getTracks()) t.stop();
   state.stream = null;
   state.track = null;
@@ -442,47 +448,6 @@ function releaseWakeLock() {
 
 // ---------- кадр ----------
 
-/** Какая часть кадра камеры распознаётся и как её точки ложатся на экран. */
-function computeArea() {
-  const vw = el.video.videoWidth;
-  const vh = el.video.videoHeight;
-  const box = el.video.getBoundingClientRect();
-  if (!vw || !vh || !box.width || !box.height) return null;
-  // Картинка камеры заполняет окно с обрезкой краёв (object-fit: cover).
-  const scale = Math.max(box.width / vw, box.height / vh);
-  const visW = box.width / scale;
-  const visH = box.height / scale;
-  const visX = (vw - visW) / 2;
-  const visY = (vh - visH) / 2;
-  let sx = visX;
-  let sy = visY;
-  let sw = visW;
-  let sh = visH;
-  if (state.settings.roi) {
-    const g = el.guide.getBoundingClientRect();
-    sx = visX + (g.left - box.left) / scale;
-    sy = visY + (g.top - box.top) / scale;
-    sw = g.width / scale;
-    sh = g.height / scale;
-  }
-  sx = Math.max(0, Math.round(sx));
-  sy = Math.max(0, Math.round(sy));
-  sw = Math.max(16, Math.min(vw - sx, Math.round(sw)));
-  sh = Math.max(16, Math.min(vh - sy, Math.round(sh)));
-  const shrink = Math.min(1, Math.sqrt(MAX_AREA_PIXELS / (sw * sh)));
-  const dw = Math.max(16, Math.round(sw * shrink));
-  const dh = Math.max(16, Math.round(sh * shrink));
-  return { sx, sy, sw, sh, dw, dh, scale, visX, visY, boxW: box.width, boxH: box.height };
-}
-
-function grab(area) {
-  if (frame.canvas.width !== area.dw || frame.canvas.height !== area.dh) {
-    frame.canvas.width = area.dw;
-    frame.canvas.height = area.dh;
-  }
-  frame.ctx.drawImage(el.video, area.sx, area.sy, area.sw, area.sh, 0, 0, area.dw, area.dh);
-}
-
 function schedule(loop) {
   if (!state.running || loop !== state.loop) return;
   if (el.video.requestVideoFrameCallback) el.video.requestVideoFrameCallback((_, meta) => tick(loop, meta));
@@ -491,22 +456,19 @@ function schedule(loop) {
 
 async function tick(loop, meta) {
   if (!state.running || loop !== state.loop) return;
-  const started = performance.now();
-  if (meta && meta.presentedFrames) state.rate.frame(meta.presentedFrames, started, state.torchOn);
+  if (meta && meta.presentedFrames) state.rate.frame(meta.presentedFrames, performance.now(), state.torchOn);
   if (state.busy || el.video.readyState < 2) { schedule(loop); return; }
-  const area = computeArea();
+  const area = computeArea(el.video, state.settings.roi ? el.guide : null);
   if (!area || !state.decoder) { schedule(loop); return; }
   state.busy = true;
   try {
-    grab(area);
-    const out = await state.decoder.decode(frame);
+    const out = await state.decoder.decodeVideo(el.video, area);
+    // Пока кадр разбирался, камеру могли выключить — этот кадр уже не к месту.
+    if (!state.running || loop !== state.loop) return;
     const now = performance.now();
     state.area = area;
-    state.frames.frame(out.ms, out.results.length, now);
-    if (state.innerTimes.length >= 3000) state.innerTimes.shift();
-    state.innerTimes.push(out.innerMs);
-    if (state.wholeTimes.length >= 3000) state.wholeTimes.shift();
-    state.wholeTimes.push(now - started);
+    state.source = out.source;
+    state.frames.frame(out.ms, out.results.length, now, out.parts, state.rate.recentFps());
     state.decodeErrors = 0;
     handleResults(out.results, area, now);
   } catch (err) {
@@ -717,31 +679,18 @@ function refreshCounters() {
 function refreshSpeed() {
   const f = state.frames.summary();
   el.sFrame.textContent = f.frames ? num(f.medianMs) : '—';
-  // Пока камера работает — за последние секунды: сразу видно, что дал фонарик. В отчёте — среднее за всё время.
+  // Пока камера работает — за последние секунды: сразу видно, если телефон начал застревать. В отчёте — за всё время.
   const fps = (state.running && state.frames.recentFps()) || f.fps;
   el.sFps.textContent = f.frames > 1 ? num(fps, 1) : '—';
   const iv = state.session.stats.intervals;
   el.sGap.textContent = iv.length ? num(median(iv) / 1000, 1) : '—';
 }
 
-/** Подсказка про свет: камера три секунды подряд отдаёт мало кадров, а фонарик выключен. */
-function refreshLight() {
-  const fps = state.running && !state.torchOn ? state.rate.recentFps() : 0;
-  // Гаснет с запасом, чтобы у самой границы не мигать.
-  const limit = el.lightHint.hidden ? LOW_CAMERA_FPS : LOW_CAMERA_FPS + 3;
-  state.darkSeconds = fps > 0 && fps < limit ? state.darkSeconds + 1 : 0;
-  el.lightHint.hidden = state.darkSeconds < 3;
-  if (el.lightHint.hidden) return;
-  el.lightHint.textContent = `Камера отдаёт мало кадров — ${num(fps)} в секунду. Похоже, не хватает света: ` +
-    (state.caps && state.caps.torch ? 'попробуйте фонарик 🔦.' : 'подойдите ближе к свету.');
-}
-
 /** Замеры начинаются заново: после сброса и после смены распознавателя. */
 function resetMeasures() {
   state.frames.reset();
   state.rate.reset();
-  state.innerTimes = [];
-  state.wholeTimes = [];
+  if (state.stalls) state.stalls = { count: 0, maxMs: 0 };
   state.sizes = { barPx: [], boxSide: [], unitSide: [] };
 }
 
@@ -823,22 +772,20 @@ function cameraInfo() {
 }
 
 async function makeReport() {
-  const frames = state.frames.summary();
-  frames.innerMedianMs = median(state.innerTimes);
-  frames.wholeMedianMs = median(state.wholeTimes);
-  frames.activeMs = state.frames.activeMs;
   return buildReport({
     version: VERSION,
     when: new Date(),
     env: await environment(),
     camera: cameraInfo() || state.lastCamera || null,
     decoder: {
-      kind: state.decoderInfo.kind, version: state.decoderInfo.version, initMs: state.decoderInfo.initMs,
+      ...state.decoderInfo, source: state.source,
+      canvasReason: (state.decoder && state.decoder.directError) || (state.area && state.area.dw !== state.area.sw ? 'кадр уменьшается' : ''),
       nativeSupported: state.native.supported, nativeReason: state.native.reason,
     },
     settings: state.settings,
     area: state.area ? { w: state.area.dw, h: state.area.dh } : null,
-    frames,
+    frames: state.frames.summary(),
+    stalls: state.stalls,
     rate: state.rate.summary(),
     sizes: state.sizes,
     session: state.session,
@@ -891,7 +838,7 @@ async function checkFile(file) {
       tryHarder: true, workerUrl: new URL('../shared/decoder-worker.js', import.meta.url).href,
     });
     decoders.push(zx);
-    if (state.native.available && NativeDecoder.usable(state.native.supported)) {
+    if (NativeDecoder.usable(state.native.supported)) {
       decoders.push(new NativeDecoder(wantedFormats(), state.native.supported));
     }
     for (const decoder of decoders) {
@@ -924,7 +871,7 @@ function openSettings() {
   el.setExtra.checked = s.extra;
   el.setSound.checked = s.sound;
   el.setVibrate.checked = s.vibrate;
-  el.nativeNote.textContent = state.native.available
+  el.nativeNote.textContent = state.native.supported.length
     ? 'Встроенный распознаватель читает: ' + state.native.supported.join(', ') +
       (NativeDecoder.usable(state.native.supported) ? '.' : '. Нужных видов (DataMatrix и Code 128) среди них нет — будет zxing.')
     : 'Встроенного распознавателя нет (' + state.native.reason + ') — работает zxing.';
@@ -952,7 +899,7 @@ async function closeSettings() {
     if (decoderChanged) {
       // Замеры старого распознавателя к новому не относятся.
       resetMeasures();
-      await buildDecoder();
+      await ensureDecoder(true);
     }
     if (before.resolution !== s.resolution && state.running) await startCamera();
   } catch (err) {
@@ -995,32 +942,70 @@ function wire() {
   armed(el.resetBtn, 'Стереть всё?', resetAll);
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-      if (state.running) {
-        state.lastCamera = cameraInfo();
-        pauseScanning('Страницу свернули — камера остановлена. Список и счётчики сохранены.');
-      }
+    if (!document.hidden) {
+      checkForUpdate();
+    } else if (state.running) {
+      state.lastCamera = cameraInfo();
+      pauseScanning('Страницу свернули — камера остановлена. Список и счётчики сохранены.');
     }
   });
   window.addEventListener('load', initTelegram);
+  el.updateBtn.addEventListener('click', () => location.reload());
   setInterval(refreshCounters, 300);
   setInterval(refreshSpeed, 1000);
-  setInterval(refreshLight, 1000);
+  watchStalls();
+}
+
+/** Сколько раз страница замирала. Картинка камеры и кнопки в это время стоят — это и есть «виснет». */
+function watchStalls() {
+  if (!window.PerformanceObserver || !(PerformanceObserver.supportedEntryTypes || []).includes('longtask')) return;
+  state.stalls = { count: 0, maxMs: 0 };
+  new PerformanceObserver((list) => {
+    if (!state.running) return;
+    for (const task of list.getEntries()) {
+      state.stalls.count++;
+      state.stalls.maxMs = Math.max(state.stalls.maxMs, task.duration);
+    }
+  }).observe({ type: 'longtask' });
+}
+
+// ---------- новая версия ----------
+
+/**
+ * Вкладка в телефоне живёт днями, и отчёты приходили от прежней версии, хотя новая уже вышла. Поэтому страница сама
+ * сверяет себя с выложенной: ничего не отсканировано — обновляется сразу, иначе предлагает.
+ */
+async function checkForUpdate() {
+  try {
+    const text = await (await fetch('stand.js', { cache: 'no-store' })).text();
+    const found = /^const VERSION = '([^']+)'/m.exec(text);
+    if (!found || found[1] === VERSION) return;
+    // Мимо кэша и все разом: страница из новых и старых файлов вперемешку не заработала бы.
+    await Promise.all(PAGE_FILES.map((file) => fetch(file, { cache: 'reload' })));
+    if (!state.running && !state.session.counts().total && sessionStorage.getItem('stand.updated') !== found[1]) {
+      sessionStorage.setItem('stand.updated', found[1]);
+      location.reload();
+      return;
+    }
+    el.updateText.textContent = `Вышла версия ${found[1]}. Если нужен отчёт, сначала скопируйте его: после обновления список будет пуст.`;
+    el.updateBar.hidden = false;
+  } catch { /* нет связи — работает та версия, что есть */ }
 }
 
 async function main() {
   wire();
   initTelegram();
   refreshCounters();
+  checkForUpdate();
   state.native = await probeNative();
   try {
-    await buildDecoder();
+    await ensureDecoder();
   } catch (err) {
     showError('Распознаватель не запустился: ' + ((err && err.message) || err));
   }
 }
 
 // Для проверок страницы из тестов: состояние и отчёт без нажатий.
-window.__stand = { version: VERSION, state, makeReport, startCamera, resetAll };
+window.__stand = { version: VERSION, state, makeReport, startCamera, resetAll, checkForUpdate };
 
 main();

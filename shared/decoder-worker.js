@@ -1,11 +1,15 @@
 // Распознавание кадров в отдельном потоке: пока идёт разбор кадра, картинка камеры и список не замирают.
 // Обычный (не модульный) поток — так он работает и в старых встроенных браузерах.
 //
+// Квадратные коды zxing ищет по всему кадру сам. Линейные сначала находит и выпрямляет stripes.js — иначе код читался
+// бы только у коробки, стоящей ровно.
+//
 // Распознаватель — zxing-wasm (ZXing-C++ в WebAssembly). Его файл .wasm лежит рядом, на том же адресе, что и
 // страница: внешние сети доставки на складе могут быть недоступны, а от их доступности зависел бы весь сканер.
-/* global ZXingWASM */
+/* global ZXingWASM, Stripes */
 
 importScripts('../vendor/zxing-wasm/reader.iife.js');
+importScripts('./stripes.js');
 
 let ready = null;
 
@@ -21,8 +25,69 @@ function init() {
   return ready;
 }
 
+// Память под кадр выделяется один раз. Новая на каждый кадр — это десятки мегабайт мусора в секунду, и телефон
+// начинает замирать на его уборке.
+let planes = null;
+let gray = null;
+let rgba = null;
+
+function grayBuffer(size) {
+  if (!gray || gray.length !== size) gray = new Uint8Array(size);
+  return gray;
+}
+
+/** Кадр видео → яркость. У кадра камеры она лежит отдельно (YUV), цвет сканеру не нужен. */
+async function grayOfFrame(frame, rect) {
+  const format = String(frame.format || '');
+  const yuv = /^(I420|I422|I444|NV12)A?$/.test(format);
+  const packed = /^(RGBA|RGBX|BGRA|BGRX)$/.test(format);
+  if (!yuv && !packed) throw new Error('незнакомый вид кадра: ' + (format || 'не назван'));
+  const size = frame.allocationSize({ rect });
+  if (!planes || planes.byteLength < size) planes = new ArrayBuffer(size);
+  const layout = await frame.copyTo(planes, { rect });
+  const { offset, stride } = layout[0];
+  const { width, height } = rect;
+  if (yuv) {
+    if (stride === width) return new Uint8Array(planes, offset, width * height);
+    const out = grayBuffer(width * height);
+    for (let y = 0; y < height; y++) out.set(new Uint8Array(planes, offset + y * stride, width), y * width);
+    return out;
+  }
+  const src = new Uint8Array(planes, offset);
+  const out = grayBuffer(width * height);
+  // Красный и синий входят в яркость с разным весом, а стоят у RGBA и BGRA наоборот.
+  const [r, b] = format[0] === 'R' ? [77, 29] : [29, 77];
+  for (let y = 0, q = 0; y < height; y++) {
+    for (let x = 0, p = y * stride; x < width; x++, p += 4) out[q++] = (src[p] * r + src[p + 1] * 150 + src[p + 2] * b) >> 8;
+  }
+  return out;
+}
+
+function grayOfPixels(pixels, size) {
+  const out = grayBuffer(size);
+  for (let i = 0, p = 0; i < size; i++, p += 4) out[i] = (pixels[p] * 77 + pixels[p + 1] * 150 + pixels[p + 2] * 29) >> 8;
+  return out;
+}
+
+function toImage(pixels, width, height) {
+  return typeof ImageData === 'function' ? new ImageData(pixels, width, height) : { data: pixels, width, height };
+}
+
+/** Яркость → картинка, какую принимает zxing. */
+function imageOfGray(light, width, height) {
+  if (!rgba || rgba.length !== width * height * 4) rgba = new Uint8ClampedArray(width * height * 4);
+  const px = new Uint32Array(rgba.buffer);
+  for (let i = 0; i < px.length; i++) px[i] = 0xff000000 | (light[i] * 0x010101);
+  return toImage(rgba, width, height);
+}
+
+function plain(r, points) {
+  return { text: r.text, format: r.format, symbologyId: r.symbologyIdentifier, contentType: r.contentType, points };
+}
+
 self.onmessage = async (event) => {
   const m = event.data;
+  let stage = '';
   try {
     if (m.type === 'init') {
       const t0 = performance.now();
@@ -30,27 +95,48 @@ self.onmessage = async (event) => {
       self.postMessage({ type: 'ready', id: m.id, ms: performance.now() - t0, version: ZXingWASM.ZXING_WASM_VERSION });
       return;
     }
-    if (m.type === 'decode') {
-      await init();
-      const t0 = performance.now();
+    if (m.type !== 'decode') return;
+    await init();
+    const started = performance.now();
+    let width;
+    let height;
+    let light;
+    let image = null;
+    let source = '';
+    if (m.frame) {
+      stage = 'frame';
+      source = String(m.frame.format || '');
+      ({ width, height } = m.rect);
+      try {
+        light = await grayOfFrame(m.frame, m.rect);
+      } finally {
+        // Незакрытые кадры держат память камеры, и она останавливается.
+        m.frame.close();
+      }
+      stage = '';
+    } else {
+      ({ width, height } = m);
       const pixels = new Uint8ClampedArray(m.buffer);
-      const image = typeof ImageData === 'function'
-        ? new ImageData(pixels, m.width, m.height)
-        : { data: pixels, width: m.width, height: m.height };
-      const found = await ZXingWASM.readBarcodes(image, m.options);
-      const ms = performance.now() - t0;
-      self.postMessage({
-        type: 'result', id: m.id, ms,
-        results: found.map((r) => ({
-          text: r.text,
-          format: r.format,
-          symbologyId: r.symbologyIdentifier,
-          contentType: r.contentType,
-          points: [r.position.topLeft, r.position.topRight, r.position.bottomRight, r.position.bottomLeft],
-        })),
-      });
+      image = toImage(pixels, width, height);
+      light = grayOfPixels(pixels, width * height);
     }
+    const copied = performance.now();
+    const results = [];
+    if (m.matrix) {
+      const found = await ZXingWASM.readBarcodes(image || imageOfGray(light, width, height), m.matrix);
+      for (const r of found) results.push(plain(r, [r.position.topLeft, r.position.topRight, r.position.bottomRight, r.position.bottomLeft]));
+    }
+    const matrixDone = performance.now();
+    if (m.linear) {
+      const found = await Stripes.read(light, width, height,
+        (strip) => ZXingWASM.readBarcodes(toImage(strip.data, strip.width, strip.height), m.linear));
+      for (const f of found) results.push(plain(f.read, f.points));
+    }
+    self.postMessage({
+      type: 'result', id: m.id, results, source,
+      copyMs: copied - started, matrixMs: matrixDone - copied, linearMs: performance.now() - matrixDone,
+    });
   } catch (err) {
-    self.postMessage({ type: 'error', id: m.id, message: String((err && err.message) || err) });
+    self.postMessage({ type: 'error', id: m.id, stage, message: String((err && err.message) || err) });
   }
 };

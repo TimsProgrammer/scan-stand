@@ -16,6 +16,7 @@
   <h1>Стенд сканера</h1>
   <span id="env" class="badge">…</span>
 </header>
+<p id="updateBar" hidden><span id="updateText"></span> <button id="updateBtn" type="button">Обновить</button></p>
 
 <section id="cam">
   <video id="video" playsinline muted autoplay></video>
@@ -46,7 +47,6 @@
   <span>кадров в секунду <b id="sFps">—</b></span>
   <span>между кодами <b id="sGap">—</b> с</span>
 </section>
-<p id="lightHint" hidden></p>
 <p id="passLine" hidden></p>
 <p id="error" hidden></p>
 
@@ -77,9 +77,8 @@
   <h2>Настройки</h2>
   <label>Распознаватель
     <select id="setDecoder">
-      <option value="auto">выбрать самому</option>
-      <option value="native">встроенный в телефон</option>
-      <option value="zxing">zxing</option>
+      <option value="zxing">zxing — обычный</option>
+      <option value="native">встроенный в телефон — для сравнения</option>
     </select>
   </label>
   <p id="nativeNote" class="note"></p>
@@ -103,7 +102,8 @@
       <option value="3">с третьего чтения</option>
     </select>
   </label>
-  <label class="check"><input id="setHarder" type="checkbox"> усиленный поиск (zxing): медленнее, но читает трудные коды</label>
+  <p class="note">С первого чтения в список изредка попадает ошибочно прочитанный код.</p>
+  <label class="check"><input id="setHarder" type="checkbox"> усиленный поиск квадратных кодов: медленнее, но читает трудные</label>
   <label class="check"><input id="setExtra" type="checkbox"> читать штрих-код товара (EAN, ITF)</label>
   <label class="check"><input id="setSound" type="checkbox"> звук</label>
   <label class="check"><input id="setVibrate" type="checkbox"> вибрация</label>

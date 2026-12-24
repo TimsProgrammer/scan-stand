@@ -28,6 +28,15 @@ function stamp(date) {
   return `${p(date.getDate())}.${p(date.getMonth() + 1)}.${date.getFullYear()} ${p(date.getHours())}:${p(date.getMinutes())}`;
 }
 
+/** Из чего складывается кадр. Порядок — как идёт работа. */
+const PARTS = [
+  ['copy', 'копирование'], ['matrix', 'квадратные коды'], ['linear', 'линейные'], ['detect', 'распознавание'], ['wait', 'ожидание'],
+];
+
+function partsText(parts) {
+  return PARTS.filter(([name]) => parts && parts[name] !== undefined).map(([name, label]) => `${label} ${num(parts[name])}`).join(', ');
+}
+
 function formatsOf(item) {
   return [...item.formats].sort().map(formatLabel).join(' + ');
 }
@@ -38,10 +47,11 @@ function formatsOf(item) {
  * @param {Date} d.when
  * @param {object} d.env среда: telegram ({platform, version} или null), userAgent, model, screen, cores, memory
  * @param {object|null} d.camera камера: label, width, height, fps, torch, zoom, focusModes
- * @param {object} d.decoder распознаватель: kind, version, formats, nativeSupported, nativeReason, initMs
+ * @param {object} d.decoder распознаватель: kind, version, initMs, source (откуда берётся кадр), canvasReason, nativeSupported, nativeReason
  * @param {object} d.settings настройки: roi, resolution, confirmReads, tryHarder
  * @param {{w: number, h: number}|null} d.area размер распознаваемой области в точках
- * @param {object} d.frames итог FrameStats.summary(), activeMs, innerMedianMs и wholeMedianMs (кадр вместе с копированием)
+ * @param {object} d.frames итог FrameStats.summary()
+ * @param {{count: number, maxMs: number}|null} [d.stalls] сколько раз замирала сама страница; null — браузер не измеряет
  * @param {{off: number, on: number}} [d.rate] итог CameraRate.summary(): что отдаёт сама камера
  * @param {{barPx: number[], boxSide: number[], unitSide: number[]}} [d.sizes] размеры прочитанных кодов в кадре
  * @param {import('../shared/scan-session.js').ScanSession} d.session
@@ -85,7 +95,10 @@ export function buildReport(d) {
   lines.push('Распознаватель: ' + (dec.kind === 'native'
     ? 'встроенный в телефон'
     : `zxing-wasm ${dec.version || ''}`.trim()) +
-    (dec.initMs ? `, запуск ${num(dec.initMs)} мс` : ''));
+    (dec.initMs ? `, запуск ${num(dec.initMs)} мс` : '') +
+    (!dec.source ? '' : dec.source === 'холст'
+      ? '; кадр берётся через холст' + (dec.canvasReason ? ` (${dec.canvasReason})` : '')
+      : `; кадр берётся прямо из видео (${dec.source})`));
   lines.push('Встроенный распознаватель: ' + (dec.nativeSupported && dec.nativeSupported.length
     ? 'читает ' + dec.nativeSupported.join(', ')
     : 'нет' + (dec.nativeReason ? ` (${dec.nativeReason})` : '')));
@@ -102,12 +115,17 @@ export function buildReport(d) {
 
   const f = d.frames || {};
   lines.push('Кадры: ' + (f.activeMs ? `за ${num(f.activeMs / 1000)} с ` : '') +
-    `обработано ${f.frames || 0}, с кодом ${f.framesWithCode || 0}; ` +
-    `кадр — ${num(f.medianMs)} мс (95% — до ${num(f.p95Ms)} мс)` +
-    (f.innerMedianMs !== undefined && dec.kind !== 'native' ? `, из них распознавание ${num(f.innerMedianMs)} мс` : '') +
-    (f.wholeMedianMs ? `, вместе с копированием ${num(f.wholeMedianMs)} мс` : '') +
-    `; кадров в секунду — ${num(f.fps, 1)}`);
-  // Кадров мало у самой камеры — ей не хватает света; камера отдаёт больше, чем разобрано, — не успевает страница.
+    `обработано ${f.frames || 0}, с кодом ${f.framesWithCode || 0}; кадров в секунду — ${num(f.fps, 1)}`);
+  if (f.frames) lines.push(`Кадр — ${num(f.medianMs)} мс (95% — до ${num(f.p95Ms)} мс): ${partsText(f.parts)}`);
+  if (f.slowest) {
+    const at = f.slowest;
+    lines.push(`Самые медленные 3 секунды — на ${num(at.atMs / 1000)}-й: ${num(at.fps, 1)} кадра в секунду` +
+      (at.cameraFps ? `, камера отдавала ${num(at.cameraFps, 1)}` : '') + `; кадр — ${num(at.ms)} мс: ${partsText(at.parts)}`);
+    lines.push(`Самая долгая заминка между кадрами — ${num(f.longestGapMs / 1000, 1)} с` + (!d.stalls ? '' : d.stalls.count
+      ? `; страница замирала дольше чем на 50 мс: ${d.stalls.count} ${plural(d.stalls.count, 'раз', 'раза', 'раз')}, самое долгое — ${num(d.stalls.maxMs)} мс`
+      : '; страница ни разу не замирала'));
+  }
+  // Камера отдаёт больше, чем разобрано, — не успевает страница; столько же — больше взять неоткуда.
   const rate = d.rate || {};
   const rates = [
     rate.off ? `без фонарика — ${num(rate.off, 1)}` : null,

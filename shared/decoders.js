@@ -1,47 +1,115 @@
-// Два распознавателя за одним видом: встроенный в телефон (BarcodeDetector) и zxing-wasm в отдельном потоке.
-// Оба отдают одно и то же: список { text, format, symbologyId?, contentType?, points } и время разбора кадра.
+// Распознаватели кодов. Рабочий — zxing-wasm в отдельном потоке. Встроенный в телефон (BarcodeDetector) остался только
+// в стенде, для сравнения: на складе (Xiaomi 14, 24.12.2026) он не прочитал ни одного линейного кода.
+// Оба берут кадр видео и отдают одно и то же: { ms, parts, source, results: [{ text, format, symbologyId?, contentType?, points }] }.
 
 /** Имена видов кодов у встроенного распознавателя и у zxing. */
 const NATIVE_FORMATS = { datamatrix: 'data_matrix', code128: 'code_128', ean13: 'ean_13', ean8: 'ean_8', itf: 'itf', qrcode: 'qr_code' };
 const ZXING_FORMATS = { datamatrix: 'DataMatrix', code128: 'Code128', ean13: 'EAN13', ean8: 'EAN8', itf: 'ITF', qrcode: 'QRCode' };
 
+/** Линейные коды читаются по выпрямленной полосе (stripes.js), остальные zxing ищет по всему кадру сам. */
+const LINEAR = new Set(['code128', 'ean13', 'ean8', 'itf']);
+
+// Настройки zxing — одни и те же в странице и в замерах на компьютере. Текст просим как есть, с разделителями GS:
+// вид «(01)…(21)…» пришлось бы разбирать обратно.
+
 /**
- * Настройки zxing — одни и те же в странице и в замерах на компьютере.
+ * Квадратные коды: ищутся по всему кадру, под любым углом.
  * @param {string[]} formats виды кодов: datamatrix, code128, …
+ * @returns {object|null} null — квадратных среди них нет
  */
-export function zxingOptions(formats, tryHarder) {
-  return {
-    formats: formats.map((f) => ZXING_FORMATS[f]).filter(Boolean),
-    // Текст как есть, с разделителями GS: вид «(01)…(21)…» пришлось бы разбирать обратно.
-    textMode: 'Plain',
-    tryHarder: tryHarder !== false,
-    // Линейные коды на коробках наклеены вертикально.
-    tryRotate: true,
-    tryInvert: false,
-    tryDownscale: true,
-    // Этикетка с квадратным и линейным кодом, соседние коробки в кадре.
+export function matrixOptions(formats, tryHarder) {
+  const wanted = formats.filter((f) => !LINEAR.has(f)).map((f) => ZXING_FORMATS[f]).filter(Boolean);
+  return wanted.length ? {
+    formats: wanted, textMode: 'Plain', tryHarder: tryHarder !== false, tryRotate: true, tryInvert: false, tryDownscale: true,
+    // Соседние коробки в одном кадре.
     maxNumberOfSymbols: 6,
+  } : null;
+}
+
+/** Линейные коды: zxing получает ровную полосу, поворачивать и уменьшать её незачем. null — линейных среди видов нет. */
+export function linearOptions(formats) {
+  const wanted = formats.filter((f) => LINEAR.has(f)).map((f) => ZXING_FORMATS[f]).filter(Boolean);
+  return wanted.length ? {
+    formats: wanted, textMode: 'Plain', tryHarder: true, tryRotate: false, tryInvert: false, tryDownscale: false,
+    maxNumberOfSymbols: 3,
+  } : null;
+}
+
+/** Больше этого точек в кадр распознавания не берём: дальше скорость падает, а коды читаются не лучше. */
+const MAX_AREA_PIXELS = 3_000_000;
+
+/**
+ * Какая часть кадра камеры распознаётся и как её точки ложатся на экран. Картинка камеры заполняет окно с обрезкой
+ * краёв (object-fit: cover).
+ * @param {HTMLVideoElement} video
+ * @param {HTMLElement|null} guide рамка прицела; null — распознаётся всё, что видно в окне
+ */
+export function computeArea(video, guide, maxPixels = MAX_AREA_PIXELS) {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  const box = video.getBoundingClientRect();
+  if (!vw || !vh || !box.width || !box.height) return null;
+  const scale = Math.max(box.width / vw, box.height / vh);
+  const visX = (vw - box.width / scale) / 2;
+  const visY = (vh - box.height / scale) / 2;
+  let sx = visX;
+  let sy = visY;
+  let sw = box.width / scale;
+  let sh = box.height / scale;
+  const aim = guide && guide.getBoundingClientRect();
+  if (aim && aim.width && aim.height) {
+    sx = visX + (aim.left - box.left) / scale;
+    sy = visY + (aim.top - box.top) / scale;
+    sw = aim.width / scale;
+    sh = aim.height / scale;
+  }
+  // Чётные координаты: цвет в кадре камеры хранится по одному на две точки, и нечётную область из него не вырезать.
+  sx = Math.max(0, 2 * Math.round(sx / 2));
+  sy = Math.max(0, 2 * Math.round(sy / 2));
+  sw = Math.max(16, 2 * Math.floor(Math.min(vw - sx, sw + 1) / 2));
+  sh = Math.max(16, 2 * Math.floor(Math.min(vh - sy, sh + 1) / 2));
+  const shrink = Math.min(1, Math.sqrt(maxPixels / (sw * sh)));
+  return {
+    sx, sy, sw, sh, dw: Math.max(16, Math.round(sw * shrink)), dh: Math.max(16, Math.round(sh * shrink)),
+    scale, visX, visY, boxW: box.width, boxH: box.height,
   };
+}
+
+/** Холст, через который кадр видео становится точками: запасной путь zxing и единственный — встроенного распознавателя. */
+class Canvas {
+  constructor() {
+    this.canvas = document.createElement('canvas');
+    this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+  }
+
+  grab(video, area) {
+    if (this.canvas.width !== area.dw || this.canvas.height !== area.dh) {
+      this.canvas.width = area.dw;
+      this.canvas.height = area.dh;
+    }
+    this.ctx.drawImage(video, area.sx, area.sy, area.sw, area.sh, 0, 0, area.dw, area.dh);
+    return this;
+  }
 }
 
 /** Что умеет встроенный распознаватель этого телефона. supported пуст — его нет. */
 export async function probeNative() {
-  if (typeof self.BarcodeDetector !== 'function') return { available: false, supported: [], reason: 'нет в этом браузере' };
+  if (typeof self.BarcodeDetector !== 'function') return { supported: [], reason: 'нет в этом браузере' };
   try {
     const supported = await self.BarcodeDetector.getSupportedFormats();
-    return { available: supported.length > 0, supported, reason: supported.length ? '' : 'не отдаёт ни одного вида кодов' };
+    return { supported, reason: supported.length ? '' : 'не отдаёт ни одного вида кодов' };
   } catch (err) {
-    return { available: false, supported: [], reason: String((err && err.message) || err) };
+    return { supported: [], reason: String((err && err.message) || err) };
   }
 }
 
 export class NativeDecoder {
   /** @param {string[]} formats виды кодов в написании без знаков: datamatrix, code128, … */
   constructor(formats, supported) {
-    this.name = 'встроенный';
     this.kind = 'native';
     this.formats = formats.map((f) => NATIVE_FORMATS[f]).filter((f) => f && supported.includes(f));
     this.detector = new self.BarcodeDetector({ formats: this.formats });
+    this.canvas = null;
   }
 
   /** Годится ли встроенный распознаватель для склада: без DataMatrix и Code 128 он бесполезен. */
@@ -53,13 +121,20 @@ export class NativeDecoder {
     return { ms: 0, version: '' };
   }
 
-  /** @param {{canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D}} frame кадр — область распознавания */
-  async decode(frame) {
+  /** @param {object} area часть кадра видео: computeArea() */
+  async decodeVideo(video, area) {
+    if (!this.canvas) this.canvas = new Canvas();
     const t0 = performance.now();
-    const found = await this.detector.detect(frame.canvas);
-    const ms = performance.now() - t0;
+    return this.decode(this.canvas.grab(video, area), t0);
+  }
+
+  /** @param {{canvas: HTMLCanvasElement}} image картинка на холсте; @param {number} t0 когда за неё взялись */
+  async decode({ canvas }, t0 = performance.now()) {
+    const copied = performance.now();
+    const found = await this.detector.detect(canvas);
+    const done = performance.now();
     return {
-      ms, innerMs: ms,
+      ms: done - t0, parts: { copy: copied - t0, detect: done - copied }, source: 'холст',
       results: found.map((b) => ({ text: b.rawValue, format: b.format, points: b.cornerPoints || [] })),
     };
   }
@@ -73,19 +148,23 @@ export class ZxingDecoder {
    * @param {{tryHarder?: boolean, workerUrl: string}} options
    */
   constructor(formats, options) {
-    this.name = 'zxing';
     this.kind = 'zxing';
-    this.version = '';
-    this.readerOptions = zxingOptions(formats, options.tryHarder);
+    this.matrix = matrixOptions(formats, options.tryHarder);
+    this.linear = linearOptions(formats);
     this.worker = new Worker(options.workerUrl);
     this.pending = new Map();
     this.seq = 0;
+    this.canvas = null;
+    /** Брать ли кадр прямо из видео; directError — почему нет. */
+    this.direct = typeof self.VideoFrame === 'function';
+    this.directError = this.direct ? '' : 'браузер не умеет';
+    this.directFails = 0;
     this.worker.onmessage = (event) => {
       const m = event.data;
       const waiter = this.pending.get(m.id);
       if (!waiter) return;
       this.pending.delete(m.id);
-      if (m.type === 'error') waiter.reject(new Error(m.message));
+      if (m.type === 'error') waiter.reject(Object.assign(new Error(m.message), { stage: m.stage }));
       else waiter.resolve(m);
     };
     this.worker.onerror = (event) => {
@@ -95,31 +174,80 @@ export class ZxingDecoder {
     };
   }
 
-  call(message, transfer) {
+  call(message, transfer = []) {
     const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ ...message, id }, transfer || []);
-    });
+    this.worker.postMessage({ ...message, id }, transfer);
+    return new Promise((resolve, reject) => { this.pending.set(id, { resolve, reject }); });
   }
 
   async ready() {
     const m = await this.call({ type: 'init' });
-    this.version = m.version;
     return { ms: m.ms, version: m.version };
   }
 
   /**
-   * @param {{canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D}} frame кадр — область распознавания
-   * @returns ms — всё вместе с копированием кадра в поток; innerMs — само распознавание.
+   * Кадр видео. Страница его только передаёт: копирует и разбирает поток распознавания. Копия через холст занимала
+   * страницу на 48 мс из 72 (Xiaomi 14, 24.12.2026) — кадров выходило вдвое меньше, а картинка подвисала.
+   * @param {object} area часть кадра: computeArea()
+   * @returns ms — кадр целиком; parts — из чего он сложился; source — откуда взят: вид кадра видео или «холст»
    */
-  async decode(frame) {
+  async decodeVideo(video, area) {
     const t0 = performance.now();
-    const image = frame.ctx.getImageData(0, 0, frame.canvas.width, frame.canvas.height);
+    // Уменьшать кадр умеет только холст.
+    if (this.direct && area.dw === area.sw && area.dh === area.sh) {
+      try {
+        const out = this.output(await this.sendFrame(video, area), t0);
+        this.directFails = 0;
+        return out;
+      } catch (err) {
+        if (err.stage !== 'frame') throw err;
+        // Один сбой бывает, когда камеру переключили; три подряд — так устроен этот телефон.
+        if (++this.directFails >= 3) {
+          this.direct = false;
+          this.directError = err.message;
+        }
+      }
+    }
+    if (!this.canvas) this.canvas = new Canvas();
+    return this.decode(this.canvas.grab(video, area), t0);
+  }
+
+  /** Ошибка с пометкой stage: 'frame' — кадр взять не вышло, но тот же кадр ещё можно прочитать через холст. */
+  async sendFrame(video, area) {
+    let frame = null;
+    let reply;
+    try {
+      frame = new self.VideoFrame(video);
+      const seen = frame.visibleRect;
+      // Бывает, что кадр лежит на боку и поворачивается только при показе: координаты области ему не подходят.
+      if (frame.rotation || frame.flip || seen.width !== video.videoWidth || seen.height !== video.videoHeight) {
+        throw new Error('кадр повёрнут');
+      }
+      const rect = { x: seen.x + area.sx, y: seen.y + area.sy, width: area.sw, height: area.sh };
+      reply = this.call({ type: 'decode', frame, rect, matrix: this.matrix, linear: this.linear }, [frame]);
+    } catch (err) {
+      if (frame) frame.close();
+      throw Object.assign(new Error((err && err.message) || String(err)), { stage: 'frame' });
+    }
+    return reply;
+  }
+
+  /** @param {{canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D}} image картинка на холсте; @param {number} t0 когда за неё взялись */
+  async decode({ canvas, ctx }, t0 = performance.now()) {
+    const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const copied = performance.now() - t0;
     const m = await this.call(
-      { type: 'decode', buffer: image.data.buffer, width: image.width, height: image.height, options: this.readerOptions },
+      { type: 'decode', buffer: image.data.buffer, width: image.width, height: image.height, matrix: this.matrix, linear: this.linear },
       [image.data.buffer]);
-    return { ms: performance.now() - t0, innerMs: m.ms, results: m.results };
+    return this.output(m, t0, copied);
+  }
+
+  output(m, t0, copied = 0) {
+    const ms = performance.now() - t0;
+    const copy = copied + m.copyMs;
+    // wait — передача туда и обратно: растёт, когда занята сама страница.
+    const wait = Math.max(0, ms - copy - m.matrixMs - m.linearMs);
+    return { ms, parts: { copy, matrix: m.matrixMs, linear: m.linearMs, wait }, source: m.source || 'холст', results: m.results };
   }
 
   dispose() {
@@ -127,17 +255,4 @@ export class ZxingDecoder {
     for (const waiter of this.pending.values()) waiter.reject(new Error('распознаватель остановлен'));
     this.pending.clear();
   }
-}
-
-/**
- * Какой распознаватель взять.
- * @param {'auto'|'native'|'zxing'} mode
- * @param {{available: boolean, supported: string[]}} native итог probeNative()
- * @returns {'native'|'zxing'}
- */
-export function chooseDecoder(mode, native) {
-  const nativeOk = native.available && NativeDecoder.usable(native.supported);
-  if (mode === 'native') return nativeOk ? 'native' : 'zxing';
-  if (mode === 'zxing') return 'zxing';
-  return nativeOk ? 'native' : 'zxing';
 }

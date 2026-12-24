@@ -216,8 +216,8 @@ function hamming(a, b) {
   return d;
 }
 
-/** Частота за последние секунды: средняя за весь сеанс не показала бы, что изменилось после включения фонарика. */
-class RecentRate {
+/** Последние секунды: средняя за весь сеанс не показала бы ни что дал фонарик, ни где телефон начал застревать. */
+class Recent {
   constructor(windowMs = 3000) {
     this.windowMs = windowMs;
     this.clear();
@@ -225,32 +225,33 @@ class RecentRate {
 
   clear() {
     this.items = [];
+    this.ms = 0;
   }
 
-  add(frames, ms, now) {
-    this.items.push({ frames, ms, now });
+  /** @param {number} frames сколько кадров прошло за ms; @param {object} [parts] числа, по которым нужна средняя */
+  add(frames, ms, now, parts) {
+    this.items.push({ frames, ms, now, parts });
     while (now - this.items[0].now > this.windowMs) this.items.shift();
+    this.ms = this.items.reduce((sum, i) => sum + i.ms, 0);
   }
 
-  /** 0 — замеров меньше чем за секунду. */
+  /** Кадров в секунду; 0 — замеров меньше чем за секунду. */
   fps() {
-    let frames = 0;
-    let ms = 0;
-    for (const i of this.items) {
-      frames += i.frames;
-      ms += i.ms;
-    }
-    return ms >= 1000 ? frames * 1000 / ms : 0;
+    return this.ms >= 1000 ? this.items.reduce((sum, i) => sum + i.frames, 0) * 1000 / this.ms : 0;
+  }
+
+  average() {
+    const sums = {};
+    for (const i of this.items) for (const [name, value] of Object.entries(i.parts)) sums[name] = (sums[name] || 0) + value;
+    for (const name of Object.keys(sums)) sums[name] /= this.items.length;
+    return sums;
   }
 }
 
-/** Промежуток между кадрами длиннее этого — камеру выключали или страницу сворачивали, а не снимали медленно, мс. */
-const PAUSE_MS = 2000;
-
 /**
- * Сколько кадров в секунду отдаёт сама камера — отдельно с фонариком и без него. В полумраке телефон снимает реже и с
- * длинной выдержкой: кадров мало не потому, что распознаватель не успевает. Без этого замера две причины не различить.
- * Счёт идёт по номеру показанного кадра видео, поэтому кадры, до которых страница не дошла, тоже учтены.
+ * Сколько кадров в секунду отдаёт сама камера — отдельно с фонариком и без него. Без этого замера не различить: кадров
+ * мало, потому что их не даёт камера, или потому что не успевает страница. Счёт идёт по номеру показанного кадра
+ * видео, поэтому кадры, до которых страница не дошла, тоже учтены.
  */
 export class CameraRate {
   constructor() {
@@ -260,7 +261,13 @@ export class CameraRate {
   reset() {
     this.off = { frames: 0, ms: 0 };
     this.on = { frames: 0, ms: 0 };
-    this.recent = new RecentRate();
+    this.recent = new Recent();
+    this.last = null;
+  }
+
+  /** Камеру выключили: время до следующего кадра в счёт не идёт. */
+  pause() {
+    this.recent.clear();
     this.last = null;
   }
 
@@ -268,11 +275,8 @@ export class CameraRate {
   frame(presented, now, torchOn) {
     const prev = this.last;
     this.last = { presented, now };
-    // Номер пошёл сначала — камеру включили заново.
-    if (!prev || presented <= prev.presented || now - prev.now >= PAUSE_MS) {
-      this.recent.clear();
-      return;
-    }
+    // Номер пошёл сначала — видео перезапустилось.
+    if (!prev || presented <= prev.presented) return;
     const frames = presented - prev.presented;
     const ms = now - prev.now;
     const side = torchOn ? this.on : this.off;
@@ -292,7 +296,7 @@ export class CameraRate {
   }
 }
 
-/** Замеры скорости распознавания: сколько длится один кадр и сколько кадров в секунду успевает телефон. */
+/** Замеры распознавания: сколько длится кадр и из чего складывается, сколько кадров успевает телефон и где он застревал. */
 export class FrameStats {
   constructor(capacity = 3000) {
     this.capacity = capacity;
@@ -301,26 +305,50 @@ export class FrameStats {
 
   reset() {
     this.times = [];
+    this.parts = {};
     this.frames = 0;
     this.framesWithCode = 0;
+    this.gaps = 0;
     this.activeMs = 0;
+    this.longestGapMs = 0;
+    this.slowest = null;
     this.lastFrameAt = null;
-    this.recent = new RecentRate();
+    this.recent = new Recent();
   }
 
-  /** @param {number} decodeMs длительность распознавания кадра; @param {number} found сколько кодов в кадре */
-  frame(decodeMs, found, now) {
+  /** Камеру выключили: время до следующего кадра — не работа и не заминка. */
+  pause() {
+    this.recent.clear();
+    this.lastFrameAt = null;
+  }
+
+  /**
+   * @param {number} ms сколько длился кадр целиком
+   * @param {number} found сколько кодов в нём прочитано
+   * @param {Record<string, number>} [parts] из чего он сложился: название части → мс
+   * @param {number} [cameraFps] сколько кадров в секунду в это время отдавала камера
+   */
+  frame(ms, found, now, parts = {}, cameraFps = 0) {
+    const keep = (list, value) => {
+      if (list.length >= this.capacity) list.shift();
+      list.push(value);
+    };
     this.frames++;
     if (found > 0) this.framesWithCode++;
-    if (this.times.length >= this.capacity) this.times.shift();
-    this.times.push(decodeMs);
-    // Время работы считается по промежуткам между кадрами; пауза (камера остановлена) в него не входит.
-    const gap = this.lastFrameAt === null ? PAUSE_MS : now - this.lastFrameAt;
-    if (gap < PAUSE_MS) {
+    keep(this.times, ms);
+    for (const [name, value] of Object.entries(parts)) keep(this.parts[name] || (this.parts[name] = []), value);
+    if (this.lastFrameAt !== null) {
+      const gap = now - this.lastFrameAt;
+      this.gaps++;
       this.activeMs += gap;
-      this.recent.add(1, gap, now);
-    } else {
-      this.recent.clear();
+      this.longestGapMs = Math.max(this.longestGapMs, gap);
+      this.recent.add(1, gap, now, { ms, ...parts });
+      const fps = this.recent.fps();
+      // Самое медленное место: средние числа его прячут — телефон, который поработал и завис, в среднем выглядит сносно.
+      if (this.recent.ms >= 2000 && (!this.slowest || fps < this.slowest.fps)) {
+        const { ms: whole, ...rest } = this.recent.average();
+        this.slowest = { fps, cameraFps, atMs: this.activeMs, ms: whole, parts: rest };
+      }
     }
     this.lastFrameAt = now;
   }
@@ -336,7 +364,11 @@ export class FrameStats {
       framesWithCode: this.framesWithCode,
       medianMs: percentile(sorted, 0.5),
       p95Ms: percentile(sorted, 0.95),
-      fps: this.activeMs > 0 ? (this.frames - 1) * 1000 / this.activeMs : 0,
+      parts: Object.fromEntries(Object.entries(this.parts).map(([name, list]) => [name, median(list)])),
+      fps: this.activeMs > 0 ? this.gaps * 1000 / this.activeMs : 0,
+      activeMs: this.activeMs,
+      longestGapMs: this.longestGapMs,
+      slowest: this.slowest,
     };
   }
 }
