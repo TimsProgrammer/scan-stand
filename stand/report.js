@@ -4,7 +4,7 @@
 // серийного номера. Этого хватает, чтобы понять, что зашито в этикетках и как быстро они читаются.
 
 import { maskKey, shapeOf, kindLabel, formatLabel, expiryLabel } from '../shared/scan-core.js';
-import { median } from '../shared/scan-session.js';
+import { median, ONE_READ } from '../shared/scan-session.js';
 
 const KIND_ORDER = ['box', 'unit', 'gtin', 'other'];
 /** Отчёт присылают одним сообщением Telegram, а в нём 4096 знаков. */
@@ -250,6 +250,11 @@ export function buildReport(d) {
   lines.push(`Линейные коды, прочитанные один раз и не подтверждённые: ${u.total}` +
     (u.total ? ` (потом приняты — ${u.later}, так и не приняты — ${u.never.length}${lost ? ': ' + lost : ''}; ` +
       `похожи на принятые — ${u.similar.length})` : ''));
+  const single = s.list().filter((item) => item.single).length;
+  if (single) {
+    lines.push(`Номера коробок, принятые с одного чтения линейного кода: ${single} (телефон медленный; код совпал не меньше чем в ` +
+      `${ONE_READ.lines} строках полосы)`);
+  }
 
   if (s.pass === 2) {
     const cmp = s.comparePasses();
@@ -315,7 +320,7 @@ export function buildReport(d) {
       if (item.parsed.expiry) extra.push('срок ' + (expiryLabel(item.parsed.expiry) || item.parsed.expiry));
       if (item.parsed.count) extra.push(item.parsed.count + ' шт.');
       const line = ` ${item.n}. ${kindLabel(item.kind)} ${maskKey(item.parsed)} · ${formatsOf(item)} · видели ${item.sightings} ${plural(item.sightings, 'раз', 'раза', 'раз')}` +
-        (extra.length ? ' · ' + extra.join(', ') : '');
+        (item.single ? ' · с одного чтения' : '') + (extra.length ? ' · ' + extra.join(', ') : '');
       room -= line.length + 1;
       if (room < 0) break;
       shown.push(line);
