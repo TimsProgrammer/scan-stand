@@ -22,8 +22,17 @@ export const DEFAULTS = Object.freeze({
   maxIntervalMs: 10000,
 });
 
-/** Во сколько кадров должны уложиться два чтения одного кода, когда кадр разбирается дольше полусекунды. */
-const SLOW_FRAMES = 3;
+/** Код не читался столько кадров подряд и прочитан снова — это повтор (когда кадр разбирается дольше полусекунды). */
+const REAPPEAR_FRAMES = 3;
+/**
+ * Сколько кадров ждать второго чтения линейного кода. На быстром телефоне в полторы секунды их умещается два десятка,
+ * на медленном — три, а мелкий код читается не в каждом кадре: на слабом телефоне 24.12.2026 два номера коробок со
+ * штрихом в 2,2 точки прочитаны по разу и так и не приняты. Совпасть дважды ошибочное чтение не может ни за три
+ * кадра, ни за двенадцать, поэтому точность от длины ожидания не зависит.
+ */
+const CONFIRM_FRAMES = 12;
+/** Но не дольше этого, мс: человек над кодом столько не стоит. */
+const CONFIRM_MAX_MS = 10000;
 
 export class ScanSession {
   constructor(options = {}) {
@@ -44,7 +53,12 @@ export class ScanSession {
 
   /** Окно ms — но не короче трёх кадров этого телефона. */
   span(ms) {
-    return Math.max(ms, SLOW_FRAMES * this.frameMs);
+    return Math.max(ms, REAPPEAR_FRAMES * this.frameMs);
+  }
+
+  /** Сколько ждать второго чтения линейного кода: обычное время, а на медленном телефоне — двенадцать его кадров. */
+  confirmSpan() {
+    return Math.max(this.opt.confirmWindowMs, Math.min(CONFIRM_MAX_MS, CONFIRM_FRAMES * this.frameMs));
   }
 
   reset() {
@@ -54,8 +68,8 @@ export class ScanSession {
     this.pending = new Map();
     this.pass = 1;
     this.lastAcceptedAt = null;
-    /** Ключи линейных кодов, прочитанных однажды и не подтвердившихся (не больше 200). */
-    this.unconfirmedKeys = new Set();
+    /** Линейные коды, прочитанные однажды и не подтвердившиеся: ключ → разбор (не больше 200). */
+    this.unconfirmedKeys = new Map();
     this.stats = {
       accepted: { box: 0, unit: 0, gtin: 0, other: 0 },
       duplicates: 0,
@@ -138,10 +152,10 @@ export class ScanSession {
   /** Линейные коды, прочитанные один раз и не подтвердившиеся: камера прошла мимо или чтение было ошибочным. */
   expirePending(now) {
     for (const [key, pen] of this.pending) {
-      if (now - pen.last > this.span(this.opt.confirmWindowMs)) {
+      if (now - pen.last > this.confirmSpan()) {
         this.pending.delete(key);
         this.stats.unconfirmed++;
-        if (this.unconfirmedKeys.size < 200) this.unconfirmedKeys.add(key);
+        if (this.unconfirmedKeys.size < 200) this.unconfirmedKeys.set(key, pen.parsed);
       }
     }
   }
@@ -149,14 +163,18 @@ export class ScanSession {
   /**
    * Что стало с неподтверждёнными чтениями. later — код потом всё-таки приняли (камера просто прошла мимо);
    * never — так и не приняли; similar — из них похожи на принятый код (отличие в 1–2 знаках): это ошибки чтения,
-   * которые подтверждение не пропустило.
+   * которые подтверждение не пропустило; lost — разбор непринятых, в том же порядке, что never.
    */
   unconfirmedSummary() {
     let later = 0;
     const never = [];
-    for (const key of this.unconfirmedKeys) {
+    const lost = [];
+    for (const [key, parsed] of this.unconfirmedKeys) {
       if (this.items.has(key)) later++;
-      else never.push(key);
+      else {
+        never.push(key);
+        lost.push(parsed);
+      }
     }
     const similar = [];
     for (const key of never) {
@@ -166,7 +184,7 @@ export class ScanSession {
         if (d > 0 && d <= 2) { similar.push([key, other, d]); break; }
       }
     }
-    return { total: this.stats.unconfirmed, later, never, similar };
+    return { total: this.stats.unconfirmed, later, never, similar, lost };
   }
 
   remove(key) {

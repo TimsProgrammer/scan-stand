@@ -244,8 +244,11 @@ export function buildReport(d) {
     ? rejected.map(([r, n]) => `${reasons[r] || r} — ${n}`).join(', ')
     : 'ничего'));
   const u = s.unconfirmedSummary();
+  // Что именно не принято: по хвостам видно, были ли это настоящие коды, которым не хватило второго чтения.
+  const lost = u.lost.slice(0, 4).map((parsed) => `${kindLabel(parsed.kind)} ${maskKey(parsed)}`).join(', ') +
+    (u.lost.length > 4 ? ` и ещё ${u.lost.length - 4}` : '');
   lines.push(`Линейные коды, прочитанные один раз и не подтверждённые: ${u.total}` +
-    (u.total ? ` (потом приняты — ${u.later}, так и не приняты — ${u.never.length}, ` +
+    (u.total ? ` (потом приняты — ${u.later}, так и не приняты — ${u.never.length}${lost ? ': ' + lost : ''}; ` +
       `похожи на принятые — ${u.similar.length})` : ''));
 
   if (s.pass === 2) {
