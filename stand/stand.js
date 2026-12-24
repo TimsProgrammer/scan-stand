@@ -10,7 +10,7 @@ import { probeNative, NativeDecoder, ZxingDecoder, computeArea } from '../shared
 import { CameraSample, DropWatch, OwnExposure, Timeline } from '../shared/camera-watch.js';
 import { buildReport, num } from './report.js';
 
-const VERSION = '0.8';
+const VERSION = '0.9';
 /** Свои файлы страницы: когда выходит новая версия, они берутся заново все сразу. */
 const PAGE_FILES = [
   './', 'stand.css', 'stand.js', 'report.js', '../shared/scan-core.js', '../shared/scan-session.js', '../shared/decoders.js',
@@ -880,7 +880,7 @@ function noteThreads() {
   const note = state.decoder && state.decoder.twinNote;
   if (!note || note === state.threadsNote) return;
   state.threadsNote = note;
-  state.line.mark(note.helped ? 'два потока' : 'второй поток не помог');
+  state.line.mark(note.helped ? 'два потока' : note.again ? 'второй поток пока не помог' : 'второй поток не помог');
 }
 
 // ---------- что делать с прочитанным ----------

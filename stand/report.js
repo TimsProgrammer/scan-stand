@@ -9,6 +9,11 @@ import { median } from '../shared/scan-session.js';
 const KIND_ORDER = ['box', 'unit', 'gtin', 'other'];
 /** Отчёт присылают одним сообщением Telegram, а в нём 4096 знаков. */
 const MAX_CHARS = 4000;
+/** Сколько видов этикеток показывать, и сколько из них — постороннего: у каждого чужого кода строение своё. */
+const MAX_KINDS = 14;
+const MAX_OTHER_KINDS = 6;
+/** Сколько знаков виды постороннего оставляют ходу сеанса и последним кодам. */
+const ROOM_AFTER_KINDS = 700;
 
 export function num(value, digits = 0) {
   if (!Number.isFinite(value)) return '—';
@@ -171,12 +176,19 @@ export function buildReport(d) {
   if (f.frames) lines.push(`Кадр — ${num(f.medianMs)} мс (95% — до ${num(f.p95Ms)} мс): ${partsText(f.parts)}`);
   // Телефон медленный: квадратные и линейные коды пробовали искать одновременно.
   if (dec.threads) {
-    const cam = dec.threads.camera;
-    lines.push(dec.threads.helped
-      ? `Распознавание в два потока: кадр — ${num(dec.threads.after)} мс вместо ${num(dec.threads.before)}`
+    const t = dec.threads;
+    const cam = t.camera;
+    const tries = ((t.earlier && t.earlier.length) || 0) + 1;
+    const earlier = (t.earlier || []).map((e) => `${num(e.after)} мс против ${num(e.before)}`).join(', ');
+    lines.push(t.helped
+      ? `Распознавание в два потока: кадр — ${num(t.after)} мс вместо ${num(t.before)}` +
+        (earlier ? ` (${tries === 2 ? 'со' : 'с'} ${tries}-й пробы; до того — ${earlier})` : '')
       : cam
         ? `Второй поток распознавания отключён: с ним камера отдавала ${num(cam.after)} кадров в секунду вместо ${num(cam.before)}`
-        : `Второй поток распознавания не помог: кадр — ${num(dec.threads.after)} мс против ${num(dec.threads.before)} в один; отключён`);
+        : t.again
+          ? `Второй поток распознавания пока не помог: кадр — ${num(t.after)} мс против ${num(t.before)} в один; проба повторится`
+          : `Второй поток распознавания не помог: кадр — ${num(t.after)} мс против ${num(t.before)} в один` +
+            (earlier ? ` (проб: ${tries})` : '') + '; отключён');
   }
   if (f.slowest) {
     const at = f.slowest;
@@ -259,12 +271,27 @@ export function buildReport(d) {
   const ordered = [...groups.values()].sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || b.n - a.n);
   lines.push('Что в этикетках:');
   if (!ordered.length) lines.push(' — пока ничего не отсканировано');
-  for (const g of ordered) {
-    lines.push(` — ${kindLabel(g.kind)}: ${g.shape}; ${g.formats} — ${g.n} шт.` +
-      (g.extra.size ? '; на этикетке есть: ' + [...g.extra].join(', ') : ''));
-  }
-
   const roomLeft = () => MAX_CHARS - lines.join('\n').length;
+  // Три десятка видов постороннего заняли бы весь отчёт: хода сеанса в нём бы не осталось, а сам он не поместился бы
+  // в одно сообщение.
+  const hidden = { kinds: 0, n: 0 };
+  let shown = 0;
+  let shownOther = 0;
+  for (const g of ordered) {
+    const line = ` — ${kindLabel(g.kind)}: ${g.shape}; ${g.formats} — ${g.n} шт.` +
+      (g.extra.size ? '; на этикетке есть: ' + [...g.extra].join(', ') : '');
+    const other = g.kind === 'other';
+    if (shown >= MAX_KINDS || (other && (shownOther >= MAX_OTHER_KINDS || roomLeft() - line.length < ROOM_AFTER_KINDS))) {
+      hidden.kinds++;
+      hidden.n += g.n;
+      continue;
+    }
+    shown++;
+    if (other) shownOther++;
+    lines.push(line);
+  }
+  if (hidden.kinds) lines.push(` — и ещё ${hidden.kinds} ${plural(hidden.kinds, 'вид', 'вида', 'видов')} — ${hidden.n} шт.: в отчёт не поместились`);
+
   // Ход сеанса — сколько строк помещается: длинный сворачивается крупнее.
   for (const limit of d.line && d.line.rows.length ? [16, 12, 8, 4] : []) {
     const course = ['Ход сеанса (кадров в секунду: от камеры / дошло / разобрано):', ...timelineLines(d.line.summary(limit))];

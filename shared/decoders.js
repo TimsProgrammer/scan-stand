@@ -173,6 +173,12 @@ export const THREADS = {
   warmUp: 2,
   /** С двумя потоками камера должна отдавать не меньше этой доли прежних кадров: иначе они отняты у неё. */
   camera: 0.8,
+  /**
+   * Проба не помогла — ещё две: через столько миллисекунд разбора после первой и после второй. В первые секунды
+   * телефон занят запуском страницы, и проба выходит хуже, чем было бы потом: на слабом телефоне 24.12.2026 в только
+   * что обновившейся странице — 462 мс против 571 в один поток, через семь минут — 320 против 676.
+   */
+  retryAfterMs: [20000, 60000],
 };
 
 /** Сколько кадров камера уже отдала этому видео; null — браузер не говорит. */
@@ -224,10 +230,15 @@ export class ZxingDecoder {
     /** Второй поток: { worker, ready, kept, turn, warm, pair, single, … }. Появляется, когда телефон оказался медленным. */
     this.twin = null;
     /**
-     * Чем кончилась проба второго потока: { before, after, helped, camera } — кадр в один поток и в два, мс;
-     * camera — { before, after }, кадров камеры в секунду, если поток отключён из-за неё.
+     * Чем кончилась последняя проба второго потока: { before, after, helped, camera, again, earlier } — кадр в один
+     * поток и в два, мс; camera — { before, after }, кадров камеры в секунду, если поток отключён из-за неё;
+     * again — проба повторится; earlier — пробы до этой, которые не помогли: [{ before, after }].
      */
     this.twinNote = null;
+    /** Пробы, которые не помогли. */
+    this.tried = [];
+    /** Сколько ещё разбирать в один поток до новой пробы, мс. */
+    this.rest = 0;
     /** Последний кадр разбирали два потока. */
     this.paired = false;
     this.recent = [];
@@ -291,6 +302,10 @@ export class ZxingDecoder {
     const twin = this.twin;
     if (!twin) {
       if (this.noTwin) return;
+      if (this.rest > 0) {
+        this.rest -= ms;
+        return;
+      }
       this.recent.push(ms);
       if (this.recent.length > THREADS.judge) this.recent.shift();
       if (this.recent.length === THREADS.judge && median(this.recent) > THREADS.slowMs) this.startTwin();
@@ -298,7 +313,8 @@ export class ZxingDecoder {
     }
     if (!twin.ready || twin.kept) return;
     if (twin.warm > 0) {
-      twin.warm--;
+      // Кадр, во время которого поток только запустился, шёл ещё в один поток: разгоном он не считается.
+      if (this.paired) twin.warm--;
       return;
     }
     (this.paired ? twin.pair : twin.single).push(ms);
@@ -312,9 +328,18 @@ export class ZxingDecoder {
     // Кадр мог стать короче за счёт камеры: ядер мало, и второй поток отнимает их у неё.
     const camera = { before: cameraRate(twin.singleSeen), after: cameraRate(twin.pairSeen) };
     const starved = camera.before !== null && camera.after !== null && camera.after < THREADS.camera * camera.before;
-    this.twinNote = { before, after, helped: !starved && after <= THREADS.gain * before, camera: starved ? camera : null };
-    if (this.twinNote.helped) twin.kept = true;
-    else this.dropTwin();
+    const helped = !starved && after <= THREADS.gain * before;
+    // Отнятые у камеры кадры — не случайность первых секунд: такую пробу повторять незачем.
+    const again = !helped && !starved && this.tried.length < THREADS.retryAfterMs.length;
+    this.twinNote = { before, after, helped, camera: starved ? camera : null, again, earlier: this.tried.slice() };
+    if (helped) twin.kept = true;
+    else if (again) {
+      this.rest = THREADS.retryAfterMs[this.tried.length];
+      this.tried.push({ before, after });
+      // Медленный ли телефон, после передышки решается заново.
+      this.recent = [];
+      this.stopTwin();
+    } else this.dropTwin();
   }
 
   startTwin() {
@@ -332,6 +357,11 @@ export class ZxingDecoder {
   /** Второй поток больше не нужен и пробоваться не будет. */
   dropTwin() {
     this.noTwin = true;
+    this.stopTwin();
+  }
+
+  /** Второй поток остановлен; будет ли новая проба, решает вызвавший. */
+  stopTwin() {
     const twin = this.twin;
     if (!twin) return;
     this.twin = null;
