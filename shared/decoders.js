@@ -36,8 +36,8 @@ export function linearOptions(formats) {
   } : null;
 }
 
-/** Больше этого точек в кадр распознавания не берём: дальше скорость падает, а коды читаются не лучше. */
-const MAX_AREA_PIXELS = 3_000_000;
+/** Кадр крупнее 1920×1080 разбирается уменьшенным до него: иначе на каждый кадр уходило бы вчетверо больше времени. */
+const LONG_SIDE = 1920;
 
 /**
  * Какая часть кадра камеры распознаётся и как её точки ложатся на экран. Картинка камеры заполняет окно с обрезкой
@@ -45,7 +45,7 @@ const MAX_AREA_PIXELS = 3_000_000;
  * @param {HTMLVideoElement} video
  * @param {HTMLElement|null} guide рамка прицела; null — распознаётся всё, что видно в окне
  */
-export function computeArea(video, guide, maxPixels = MAX_AREA_PIXELS) {
+export function computeArea(video, guide) {
   const vw = video.videoWidth;
   const vh = video.videoHeight;
   const box = video.getBoundingClientRect();
@@ -69,14 +69,15 @@ export function computeArea(video, guide, maxPixels = MAX_AREA_PIXELS) {
   sy = Math.max(0, 2 * Math.round(sy / 2));
   sw = Math.max(16, 2 * Math.floor(Math.min(vw - sx, sw + 1) / 2));
   sh = Math.max(16, 2 * Math.floor(Math.min(vh - sy, sh + 1) / 2));
-  const shrink = Math.min(1, Math.sqrt(maxPixels / (sw * sh)));
+  // В целое число раз: так кадр ужимает сам поток распознавания.
+  const step = Math.max(1, Math.round(Math.max(vw, vh) / LONG_SIDE));
   return {
-    sx, sy, sw, sh, dw: Math.max(16, Math.round(sw * shrink)), dh: Math.max(16, Math.round(sh * shrink)),
+    sx, sy, sw, sh, step, dw: Math.floor(sw / step), dh: Math.floor(sh / step),
     scale, visX, visY, boxW: box.width, boxH: box.height,
   };
 }
 
-/** Холст, через который кадр видео становится точками: запасной путь zxing и единственный — встроенного распознавателя. */
+/** Холст, через который кадр видео становится точками: запасной путь zxing. */
 class Canvas {
   constructor() {
     this.canvas = document.createElement('canvas');
@@ -110,7 +111,6 @@ export class NativeDecoder {
     this.kind = 'native';
     this.formats = formats.map((f) => NATIVE_FORMATS[f]).filter((f) => f && supported.includes(f));
     this.detector = new self.BarcodeDetector({ formats: this.formats });
-    this.canvas = null;
   }
 
   /** Годится ли встроенный распознаватель для склада: без DataMatrix и Code 128 он бесполезен. */
@@ -122,20 +122,33 @@ export class NativeDecoder {
     return { ms: 0, version: '' };
   }
 
-  /** @param {object} area часть кадра видео: computeArea() */
+  /**
+   * Не через холст: из картинки 3840×2160 он вырезал область 141 мс, и всё это время страница стояла. Так — 16 мс
+   * (Xiaomi 14, 24.12.2026).
+   * @param {object} area часть кадра видео: computeArea()
+   */
   async decodeVideo(video, area) {
-    if (!this.canvas) this.canvas = new Canvas();
     const t0 = performance.now();
-    return this.decode(this.canvas.grab(video, area), t0);
+    const image = await createImageBitmap(video, area.sx, area.sy, area.sw, area.sh, { resizeWidth: area.dw, resizeHeight: area.dh, resizeQuality: 'low' });
+    try {
+      return await this.detect(image, t0, 'ImageBitmap');
+    } finally {
+      image.close();
+    }
   }
 
-  /** @param {{canvas: HTMLCanvasElement}} image картинка на холсте; @param {number} t0 когда за неё взялись */
-  async decode({ canvas }, t0 = performance.now()) {
+  /** @param {{canvas: HTMLCanvasElement}} image картинка на холсте */
+  decode({ canvas }) {
+    return this.detect(canvas, performance.now(), 'холст');
+  }
+
+  /** @param {number} t0 когда взялись за кадр; @param {string} source откуда он */
+  async detect(image, t0, source) {
     const copied = performance.now();
-    const found = await this.detector.detect(canvas);
+    const found = await this.detector.detect(image);
     const done = performance.now();
     return {
-      ms: done - t0, parts: { copy: copied - t0, detect: done - copied }, source: 'холст',
+      ms: done - t0, parts: { copy: copied - t0, detect: done - copied }, source,
       results: found.map((b) => ({ text: b.rawValue, format: b.format, points: b.cornerPoints || [] })),
     };
   }
@@ -194,8 +207,7 @@ export class ZxingDecoder {
    */
   async decodeVideo(video, area) {
     const t0 = performance.now();
-    // Уменьшать кадр умеет только холст.
-    if (this.direct && area.dw === area.sw && area.dh === area.sh) {
+    if (this.direct) {
       try {
         const out = this.output(await this.sendFrame(video, area), t0);
         this.directFails = 0;
@@ -225,7 +237,7 @@ export class ZxingDecoder {
         throw new Error('кадр повёрнут');
       }
       const rect = { x: seen.x + area.sx, y: seen.y + area.sy, width: area.sw, height: area.sh };
-      reply = this.call({ type: 'decode', frame, rect, matrix: this.matrix, linear: this.linear }, [frame]);
+      reply = this.call({ type: 'decode', frame, rect, step: area.step, matrix: this.matrix, linear: this.linear }, [frame]);
     } catch (err) {
       if (frame) frame.close();
       throw Object.assign(new Error((err && err.message) || String(err)), { stage: 'frame' });

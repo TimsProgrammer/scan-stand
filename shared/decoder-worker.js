@@ -36,8 +36,11 @@ function grayBuffer(size) {
   return gray;
 }
 
-/** Кадр видео → яркость. У кадра камеры она лежит отдельно (YUV), цвет сканеру не нужен. */
-async function grayOfFrame(frame, rect) {
+/**
+ * Кадр видео → яркость. У кадра камеры она лежит отдельно (YUV), цвет сканеру не нужен.
+ * @param {number} step во сколько раз уменьшить
+ */
+async function grayOfFrame(frame, rect, step) {
   const format = String(frame.format || '');
   const yuv = /^(I420|I422|I444|NV12)A?$/.test(format);
   const packed = /^(RGBA|RGBX|BGRA|BGRX)$/.test(format);
@@ -46,19 +49,27 @@ async function grayOfFrame(frame, rect) {
   if (!planes || planes.byteLength < size) planes = new ArrayBuffer(size);
   const layout = await frame.copyTo(planes, { rect });
   const { offset, stride } = layout[0];
-  const { width, height } = rect;
-  if (yuv) {
-    if (stride === width) return new Uint8Array(planes, offset, width * height);
-    const out = grayBuffer(width * height);
-    for (let y = 0; y < height; y++) out.set(new Uint8Array(planes, offset + y * stride, width), y * width);
-    return out;
-  }
+  const width = Math.floor(rect.width / step);
+  const height = Math.floor(rect.height / step);
+  if (yuv && step === 1 && stride === width) return new Uint8Array(planes, offset, width * height);
   const src = new Uint8Array(planes, offset);
   const out = grayBuffer(width * height);
+  if (yuv) {
+    // Точка — среднее по углам своего квадрата: при уменьшении вдвое это все его четыре точки.
+    const far = step - 1;
+    for (let y = 0, q = 0; y < height; y++) {
+      const top = y * step * stride;
+      const low = top + far * stride;
+      for (let x = 0, p = 0; x < width; x++, p += step) {
+        out[q++] = (src[top + p] + src[top + p + far] + src[low + p] + src[low + p + far] + 2) >> 2;
+      }
+    }
+    return out;
+  }
   // Красный и синий входят в яркость с разным весом, а стоят у RGBA и BGRA наоборот.
   const [r, b] = format[0] === 'R' ? [77, 29] : [29, 77];
   for (let y = 0, q = 0; y < height; y++) {
-    for (let x = 0, p = y * stride; x < width; x++, p += 4) out[q++] = (src[p] * r + src[p + 1] * 150 + src[p + 2] * b) >> 8;
+    for (let x = 0, p = y * step * stride; x < width; x++, p += 4 * step) out[q++] = (src[p] * r + src[p + 1] * 150 + src[p + 2] * b) >> 8;
   }
   return out;
 }
@@ -117,9 +128,10 @@ self.onmessage = async (event) => {
     if (m.frame) {
       stage = 'frame';
       source = String(m.frame.format || '');
-      ({ width, height } = m.rect);
+      width = Math.floor(m.rect.width / m.step);
+      height = Math.floor(m.rect.height / m.step);
       try {
-        light = await grayOfFrame(m.frame, m.rect);
+        light = await grayOfFrame(m.frame, m.rect, m.step);
       } finally {
         // Незакрытые кадры держат память камеры, и она останавливается.
         m.frame.close();

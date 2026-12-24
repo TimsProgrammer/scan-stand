@@ -10,7 +10,7 @@ import { probeNative, NativeDecoder, ZxingDecoder, computeArea } from '../shared
 import { CameraSample, DropWatch, OwnExposure, Timeline } from '../shared/camera-watch.js';
 import { buildReport, num } from './report.js';
 
-const VERSION = '0.6';
+const VERSION = '0.7';
 /** Свои файлы страницы: когда выходит новая версия, они берутся заново все сразу. */
 const PAGE_FILES = [
   './', 'stand.css', 'stand.js', 'report.js', '../shared/scan-core.js', '../shared/scan-session.js', '../shared/decoders.js',
@@ -21,7 +21,7 @@ const $ = (id) => document.getElementById(id);
 const DEFAULT_SETTINGS = {
   decoder: 'zxing', resolution: '1080', roi: true, confirmReads: 2, tryHarder: true, extra: true, sound: true, vibrate: true,
 };
-const RESOLUTIONS = { 720: [1280, 720], 1080: [1920, 1080], 1440: [1920, 1440], max: [3840, 2160] };
+const RESOLUTIONS = { 720: [1280, 720], 1080: [1920, 1080], max: [3840, 2160] };
 
 /** Распознаём не чаще 16 раз в секунду: чтению этого хватает, а телефон греется меньше. */
 const READ_GAP_MS = 60;
@@ -36,7 +36,7 @@ const MEASURE_MS = 3000;
 /** Во столько раз больше кадров — значит, помогло. Почти столько, сколько было вначале, — искать дальше незачем. */
 const BETTER = 1.5;
 const ENOUGH = 0.8;
-/** Помогло меньше чем на минуту — это не средство. */
+/** Помогло меньше чем на минуту — это не средство. Дольше — размер картинки запоминается: дальше камера сразу включается с ним. */
 const HOLD_MS = 60000;
 /** Ничего не помогло — следующая попытка через 3 минуты, потом через 6, 12: дело, видимо, в самом телефоне. */
 const REST_MS = 180000;
@@ -45,7 +45,7 @@ const REST_MS = 180000;
 const sizeRemedy = (size, name) => ({
   name,
   size,
-  fits: () => state.size !== size,
+  fits: () => state.size !== size && !(state.caps.width && Math.max(state.caps.width.max, state.caps.height.max) < RESOLUTIONS[size][0]),
   on: async () => {
     const before = pictureSize();
     await askSize(size);
@@ -56,8 +56,8 @@ const sizeRemedy = (size, name) => ({
 });
 
 /**
- * Что делать, когда кадров стало мало. Их недодаёт сама камера, а у страницы на неё два настоящих рычага: выдержка и
- * размер картинки. Страница пробует средства по одному, оставляет лучшее и всё это пишет в отчёт.
+ * Что делать, когда кадров стало мало. Их недодаёт сама камера, а у страницы на неё два настоящих рычага: размер
+ * картинки и выдержка. Страница пробует средства по одному, оставляет лучшее и всё это пишет в отчёт.
  * on — применить, off — вернуть как было (нет — средство разовое), fits — есть ли смысл пробовать, seen — что получилось,
  * works — годится ли с ним кадр.
  */
@@ -72,6 +72,10 @@ const REMEDIES = [
       await askSize(size);
     },
   },
+  // Chrome на Android всегда просит камеру стабилизировать картинку. Xiaomi 14 делает это для размеров примерно до
+  // 6 мегапикселей и через 3–4 секунды не успевает: вместо 30 кадров остаётся 5–8. Для 3840×2160 стабилизации у него
+  // нет, и камера держит 30 (измерено на самом телефоне 24.12.2026).
+  sizeRemedy('max', 'картинка 3840×2160'),
   {
     name: 'чаще обновлять экран',
     fits: (d) => d.screenHz < 45,
@@ -91,9 +95,6 @@ const REMEDIES = [
     // Кадров много, но они чёрные — телефон ручную выдержку не выполнил.
     works: () => state.white >= 80,
   },
-  // Chrome на Android всегда просит стабилизировать картинку, а это тяжёлая работа над каждым кадром. Обещана она только
-  // до 1920×1080 — картинка крупнее может обойтись без неё. Этикетка в ней того же размера.
-  sizeRemedy('1440', 'картинка 1920×1440'),
   sizeRemedy('720', 'картинка 1280×720'),
   {
     name: 'распознавать реже',
@@ -151,7 +152,7 @@ const state = {
   /** Ничего не помогло: сколько раз подряд и до какого времени больше не пробуем. */
   failures: 0,
   restUntil: 0,
-  /** Какую картинку просим у камеры: из настроек или, если так помогло, меньшую. */
+  /** Какую картинку просим у камеры: из настроек или ту, что помогла. */
   size: '',
   /** Насколько темнее обычного просим снимать; null — ни разу не просили, и камеру не трогаем. */
   darker: null,
@@ -580,13 +581,7 @@ async function askDarker(level) {
 async function askSize(resolution) {
   state.size = resolution;
   // Только из размеров, которые камера снимает сама: иначе браузер взял бы кадр побольше и ужимал его.
-  const wanted = { ...wantedSize(resolution), resizeMode: { exact: 'none' } };
-  if (resolution === '1440') {
-    // Нет ровно такого — подойдёт соседний, но не 1920×1080 и не кадр в 12 мегапикселей.
-    Object.assign(wanted.width, { max: 2600 });
-    Object.assign(wanted.height, { min: 1200, max: 1600 });
-  }
-  await state.track.applyConstraints(wanted);
+  await state.track.applyConstraints({ ...wantedSize(resolution), resizeMode: { exact: 'none' } });
   // Запущенная заново камера не помнит ни фонарика, ни приближения, ни выдержки.
   state.freshAt = performance.now();
   state.sent = false;
@@ -602,16 +597,6 @@ function usualSize() {
 function pictureSize() {
   const { width, height } = state.track.getSettings();
   return `${width}×${height}`;
-}
-
-/**
- * Кадр 4:3 захватывает вокруг этикетки больше, чем привычный 16:9. Показываем и читаем ту же середину: этикетка на экране
- * прежнего размера, а лишнего телефон не разбирает.
- */
-function fitView() {
-  const { videoWidth: w, videoHeight: h } = el.video;
-  const wider = state.size === '1440' && w && h ? (16 / 9) * Math.min(w, h) / Math.max(w, h) : 1;
-  el.cam.style.setProperty('--view', Math.max(1, wider).toFixed(3));
 }
 
 function renderCameraControls() {
@@ -810,6 +795,14 @@ async function letGo({ remedy, entry, since }, attempt) {
   if (remedy.off) await attempt(async () => remedy.off());
 }
 
+/** Другая картинка помогла и держится: в следующий раз камера включится сразу с ней, без просадки в начале. */
+function rememberSize(now) {
+  const size = state.kept && state.kept.remedy.size;
+  if (!size || size === state.settings.resolution || now - state.kept.since < HOLD_MS) return;
+  state.settings.resolution = size;
+  saveSettings();
+}
+
 /** Очередной кадр камеры, дошедший до страницы. */
 function cameraFrame(meta, now) {
   state.presented = meta.presentedFrames;
@@ -828,6 +821,7 @@ function everySecond() {
   if (!state.running || !state.presented) return;
   const now = performance.now();
   state.line.tick(now, { shot: shotFrames(), came: state.presented, read: state.read }, state.torchOn);
+  rememberSize(now);
   if (state.rescue || now <= state.restUntil) return;
   const drop = state.watch.silent(now);
   if (drop) rescue(drop);
@@ -1180,7 +1174,7 @@ async function makeReport() {
     camera: cameraInfo() || state.lastCamera || null,
     decoder: {
       ...state.decoderInfo, source: state.source,
-      canvasReason: (state.decoder && state.decoder.directError) || (state.area && state.area.dw !== state.area.sw ? 'кадр уменьшается' : ''),
+      canvasReason: (state.decoder && state.decoder.directError) || '',
       nativeSupported: state.native.supported, nativeReason: state.native.reason,
     },
     settings: state.settings,
@@ -1325,7 +1319,6 @@ function wire() {
     state.lastCamera = cameraInfo();
     pauseScanning();
   });
-  el.video.addEventListener('resize', fitView);
   el.torchBtn.addEventListener('click', toggleTorch);
   el.cameraBtn.addEventListener('click', nextCamera);
   el.reportBtn.addEventListener('click', openReport);
