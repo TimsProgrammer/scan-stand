@@ -5,11 +5,11 @@
 // работает ли камера внутри Telegram. Всё это показывает кнопка «Отчёт».
 
 import { maskKey, kindLabel, formatLabel, expiryLabel, parseScan, isLinearFormat, formatId } from '../shared/scan-core.js';
-import { ScanSession, FrameStats, median } from '../shared/scan-session.js';
+import { ScanSession, FrameStats, CameraRate, median } from '../shared/scan-session.js';
 import { probeNative, NativeDecoder, ZxingDecoder, chooseDecoder } from '../shared/decoders.js';
 import { buildReport, num } from './report.js';
 
-const VERSION = '0.1';
+const VERSION = '0.2';
 const $ = (id) => document.getElementById(id);
 
 const DEFAULT_SETTINGS = {
@@ -18,13 +18,15 @@ const DEFAULT_SETTINGS = {
 /** Больше этого точек в кадр распознавания не берём: дальше скорость падает, а коды читаются не лучше. */
 const MAX_AREA_PIXELS = 3_000_000;
 const RESOLUTIONS = { 720: [1280, 720], 1080: [1920, 1080], max: [3840, 2160] };
+/** Камера просит 30 кадров в секунду. Если отдаёт меньше этого числа, ей, скорее всего, не хватает света. */
+const LOW_CAMERA_FPS = 15;
 
 const el = {
   cam: $('cam'), video: $('video'), overlay: $('overlay'), guide: $('guide'), camControls: $('camControls'),
   torchBtn: $('torchBtn'), zoomBtns: $('zoomBtns'), cameraBtn: $('cameraBtn'), placeholder: $('camPlaceholder'),
   startBtn: $('startBtn'), camHint: $('camHint'), now: $('now'), env: $('env'), error: $('error'),
   cBox: $('cBox'), cUnit: $('cUnit'), cOther: $('cOther'), cDup: $('cDup'),
-  sFrame: $('sFrame'), sFps: $('sFps'), sGap: $('sGap'), passLine: $('passLine'),
+  sFrame: $('sFrame'), sFps: $('sFps'), sGap: $('sGap'), lightHint: $('lightHint'), passLine: $('passLine'),
   stopBtn: $('stopBtn'), passBtn: $('passBtn'), reportBtn: $('reportBtn'), settingsBtn: $('settingsBtn'),
   resetBtn: $('resetBtn'), list: $('list'), listEmpty: $('listEmpty'),
   reportPanel: $('reportPanel'), reportText: $('reportText'), copyBtn: $('copyBtn'), shareBtn: $('shareBtn'),
@@ -39,7 +41,12 @@ const state = {
   settings: loadSettings(),
   session: null,
   frames: new FrameStats(),
+  rate: new CameraRate(),
+  /** Сколько секунд подряд камера отдаёт мало кадров. */
+  darkSeconds: 0,
   innerTimes: [],
+  /** Кадр целиком: копирование картинки с камеры и распознавание. */
+  wholeTimes: [],
   /** Размер кодов в кадре, каким его видит распознаватель: по нему понятно, хватает ли камере разрешения. */
   sizes: { barPx: [], boxSide: [], unitSide: [] },
   native: { available: false, supported: [], reason: 'не проверялся' },
@@ -478,12 +485,14 @@ function grab(area) {
 
 function schedule(loop) {
   if (!state.running || loop !== state.loop) return;
-  if (el.video.requestVideoFrameCallback) el.video.requestVideoFrameCallback(() => tick(loop));
+  if (el.video.requestVideoFrameCallback) el.video.requestVideoFrameCallback((_, meta) => tick(loop, meta));
   else requestAnimationFrame(() => tick(loop));
 }
 
-async function tick(loop) {
+async function tick(loop, meta) {
   if (!state.running || loop !== state.loop) return;
+  const started = performance.now();
+  if (meta && meta.presentedFrames) state.rate.frame(meta.presentedFrames, started, state.torchOn);
   if (state.busy || el.video.readyState < 2) { schedule(loop); return; }
   const area = computeArea();
   if (!area || !state.decoder) { schedule(loop); return; }
@@ -496,6 +505,8 @@ async function tick(loop) {
     state.frames.frame(out.ms, out.results.length, now);
     if (state.innerTimes.length >= 3000) state.innerTimes.shift();
     state.innerTimes.push(out.innerMs);
+    if (state.wholeTimes.length >= 3000) state.wholeTimes.shift();
+    state.wholeTimes.push(now - started);
     state.decodeErrors = 0;
     handleResults(out.results, area, now);
   } catch (err) {
@@ -706,9 +717,32 @@ function refreshCounters() {
 function refreshSpeed() {
   const f = state.frames.summary();
   el.sFrame.textContent = f.frames ? num(f.medianMs) : '—';
-  el.sFps.textContent = f.frames > 1 ? num(f.fps, 1) : '—';
+  // Пока камера работает — за последние секунды: сразу видно, что дал фонарик. В отчёте — среднее за всё время.
+  const fps = (state.running && state.frames.recentFps()) || f.fps;
+  el.sFps.textContent = f.frames > 1 ? num(fps, 1) : '—';
   const iv = state.session.stats.intervals;
   el.sGap.textContent = iv.length ? num(median(iv) / 1000, 1) : '—';
+}
+
+/** Подсказка про свет: камера три секунды подряд отдаёт мало кадров, а фонарик выключен. */
+function refreshLight() {
+  const fps = state.running && !state.torchOn ? state.rate.recentFps() : 0;
+  // Гаснет с запасом, чтобы у самой границы не мигать.
+  const limit = el.lightHint.hidden ? LOW_CAMERA_FPS : LOW_CAMERA_FPS + 3;
+  state.darkSeconds = fps > 0 && fps < limit ? state.darkSeconds + 1 : 0;
+  el.lightHint.hidden = state.darkSeconds < 3;
+  if (el.lightHint.hidden) return;
+  el.lightHint.textContent = `Камера отдаёт мало кадров — ${num(fps)} в секунду. Похоже, не хватает света: ` +
+    (state.caps && state.caps.torch ? 'попробуйте фонарик 🔦.' : 'подойдите ближе к свету.');
+}
+
+/** Замеры начинаются заново: после сброса и после смены распознавателя. */
+function resetMeasures() {
+  state.frames.reset();
+  state.rate.reset();
+  state.innerTimes = [];
+  state.wholeTimes = [];
+  state.sizes = { barPx: [], boxSide: [], unitSide: [] };
 }
 
 // ---------- кнопки с подтверждением вторым нажатием ----------
@@ -736,9 +770,7 @@ function armed(button, label, action) {
 function resetAll() {
   state.session.reset();
   state.session.opt.confirmReads = state.settings.confirmReads;
-  state.frames.reset();
-  state.innerTimes = [];
-  state.sizes = { barPx: [], boxSide: [], unitSide: [] };
+  resetMeasures();
   state.firstReadMs = null;
   state.cameraStartedAt = state.running ? performance.now() : null;
   rows.clear();
@@ -793,6 +825,8 @@ function cameraInfo() {
 async function makeReport() {
   const frames = state.frames.summary();
   frames.innerMedianMs = median(state.innerTimes);
+  frames.wholeMedianMs = median(state.wholeTimes);
+  frames.activeMs = state.frames.activeMs;
   return buildReport({
     version: VERSION,
     when: new Date(),
@@ -805,6 +839,7 @@ async function makeReport() {
     settings: state.settings,
     area: state.area ? { w: state.area.dw, h: state.area.dh } : null,
     frames,
+    rate: state.rate.summary(),
     sizes: state.sizes,
     session: state.session,
     firstReadMs: state.firstReadMs,
@@ -916,9 +951,7 @@ async function closeSettings() {
   try {
     if (decoderChanged) {
       // Замеры старого распознавателя к новому не относятся.
-      state.frames.reset();
-      state.innerTimes = [];
-      state.sizes = { barPx: [], boxSide: [], unitSide: [] };
+      resetMeasures();
       await buildDecoder();
     }
     if (before.resolution !== s.resolution && state.running) await startCamera();
@@ -972,6 +1005,7 @@ function wire() {
   window.addEventListener('load', initTelegram);
   setInterval(refreshCounters, 300);
   setInterval(refreshSpeed, 1000);
+  setInterval(refreshLight, 1000);
 }
 
 async function main() {

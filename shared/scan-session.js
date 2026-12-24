@@ -216,6 +216,82 @@ function hamming(a, b) {
   return d;
 }
 
+/** Частота за последние секунды: средняя за весь сеанс не показала бы, что изменилось после включения фонарика. */
+class RecentRate {
+  constructor(windowMs = 3000) {
+    this.windowMs = windowMs;
+    this.clear();
+  }
+
+  clear() {
+    this.items = [];
+  }
+
+  add(frames, ms, now) {
+    this.items.push({ frames, ms, now });
+    while (now - this.items[0].now > this.windowMs) this.items.shift();
+  }
+
+  /** 0 — замеров меньше чем за секунду. */
+  fps() {
+    let frames = 0;
+    let ms = 0;
+    for (const i of this.items) {
+      frames += i.frames;
+      ms += i.ms;
+    }
+    return ms >= 1000 ? frames * 1000 / ms : 0;
+  }
+}
+
+/** Промежуток между кадрами длиннее этого — камеру выключали или страницу сворачивали, а не снимали медленно, мс. */
+const PAUSE_MS = 2000;
+
+/**
+ * Сколько кадров в секунду отдаёт сама камера — отдельно с фонариком и без него. В полумраке телефон снимает реже и с
+ * длинной выдержкой: кадров мало не потому, что распознаватель не успевает. Без этого замера две причины не различить.
+ * Счёт идёт по номеру показанного кадра видео, поэтому кадры, до которых страница не дошла, тоже учтены.
+ */
+export class CameraRate {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.off = { frames: 0, ms: 0 };
+    this.on = { frames: 0, ms: 0 };
+    this.recent = new RecentRate();
+    this.last = null;
+  }
+
+  /** @param {number} presented номер показанного кадра видео (presentedFrames); @param {boolean} torchOn горит ли фонарик */
+  frame(presented, now, torchOn) {
+    const prev = this.last;
+    this.last = { presented, now };
+    // Номер пошёл сначала — камеру включили заново.
+    if (!prev || presented <= prev.presented || now - prev.now >= PAUSE_MS) {
+      this.recent.clear();
+      return;
+    }
+    const frames = presented - prev.presented;
+    const ms = now - prev.now;
+    const side = torchOn ? this.on : this.off;
+    side.frames += frames;
+    side.ms += ms;
+    this.recent.add(frames, ms, now);
+  }
+
+  recentFps() {
+    return this.recent.fps();
+  }
+
+  /** @returns {{off: number, on: number}} кадров в секунду без фонарика и с ним; 0 — замеров меньше чем за секунду */
+  summary() {
+    const fps = (side) => (side.ms >= 1000 ? side.frames * 1000 / side.ms : 0);
+    return { off: fps(this.off), on: fps(this.on) };
+  }
+}
+
 /** Замеры скорости распознавания: сколько длится один кадр и сколько кадров в секунду успевает телефон. */
 export class FrameStats {
   constructor(capacity = 3000) {
@@ -229,6 +305,7 @@ export class FrameStats {
     this.framesWithCode = 0;
     this.activeMs = 0;
     this.lastFrameAt = null;
+    this.recent = new RecentRate();
   }
 
   /** @param {number} decodeMs длительность распознавания кадра; @param {number} found сколько кодов в кадре */
@@ -238,8 +315,18 @@ export class FrameStats {
     if (this.times.length >= this.capacity) this.times.shift();
     this.times.push(decodeMs);
     // Время работы считается по промежуткам между кадрами; пауза (камера остановлена) в него не входит.
-    if (this.lastFrameAt !== null && now - this.lastFrameAt < 2000) this.activeMs += now - this.lastFrameAt;
+    const gap = this.lastFrameAt === null ? PAUSE_MS : now - this.lastFrameAt;
+    if (gap < PAUSE_MS) {
+      this.activeMs += gap;
+      this.recent.add(1, gap, now);
+    } else {
+      this.recent.clear();
+    }
     this.lastFrameAt = now;
+  }
+
+  recentFps() {
+    return this.recent.fps();
   }
 
   summary() {

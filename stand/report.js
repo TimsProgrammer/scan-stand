@@ -41,7 +41,8 @@ function formatsOf(item) {
  * @param {object} d.decoder распознаватель: kind, version, formats, nativeSupported, nativeReason, initMs
  * @param {object} d.settings настройки: roi, resolution, confirmReads, tryHarder
  * @param {{w: number, h: number}|null} d.area размер распознаваемой области в точках
- * @param {object} d.frames итог FrameStats.summary() и innerMedianMs
+ * @param {object} d.frames итог FrameStats.summary(), activeMs, innerMedianMs и wholeMedianMs (кадр вместе с копированием)
+ * @param {{off: number, on: number}} [d.rate] итог CameraRate.summary(): что отдаёт сама камера
  * @param {{barPx: number[], boxSide: number[], unitSide: number[]}} [d.sizes] размеры прочитанных кодов в кадре
  * @param {import('../shared/scan-session.js').ScanSession} d.session
  * @param {number|null} d.firstReadMs время от включения камеры до первого принятого кода
@@ -100,10 +101,19 @@ export function buildReport(d) {
   ].filter(Boolean).join(', '));
 
   const f = d.frames || {};
-  lines.push(`Кадры: обработано ${f.frames || 0}, с кодом ${f.framesWithCode || 0}; ` +
+  lines.push('Кадры: ' + (f.activeMs ? `за ${num(f.activeMs / 1000)} с ` : '') +
+    `обработано ${f.frames || 0}, с кодом ${f.framesWithCode || 0}; ` +
     `кадр — ${num(f.medianMs)} мс (95% — до ${num(f.p95Ms)} мс)` +
     (f.innerMedianMs !== undefined && dec.kind !== 'native' ? `, из них распознавание ${num(f.innerMedianMs)} мс` : '') +
+    (f.wholeMedianMs ? `, вместе с копированием ${num(f.wholeMedianMs)} мс` : '') +
     `; кадров в секунду — ${num(f.fps, 1)}`);
+  // Кадров мало у самой камеры — ей не хватает света; камера отдаёт больше, чем разобрано, — не успевает страница.
+  const rate = d.rate || {};
+  const rates = [
+    rate.off ? `без фонарика — ${num(rate.off, 1)}` : null,
+    rate.on ? `с фонариком — ${num(rate.on, 1)}` : null,
+  ].filter(Boolean);
+  lines.push('Камера отдаёт кадров в секунду: ' + (rates.join(', ') || 'не измерено'));
 
   const sz = d.sizes || {};
   const sizeParts = [];

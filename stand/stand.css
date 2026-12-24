@@ -166,7 +166,8 @@ button:disabled { opacity: .5; }
 }
 #speed b { color: var(--text); font-variant-numeric: tabular-nums; }
 
-#passLine, #error { margin: 8px 2px 0; font-size: 14px; }
+#passLine, #error, #lightHint { margin: 8px 2px 0; font-size: 14px; }
+#lightHint { padding: 8px 12px; border-radius: 10px; background: var(--panel); border-left: 5px solid var(--dup); }
 #error { color: var(--bad); }
 
 #actions {
