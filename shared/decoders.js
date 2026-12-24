@@ -1,6 +1,7 @@
 // Распознаватели кодов. Рабочий — zxing-wasm в отдельном потоке. Встроенный в телефон (BarcodeDetector) остался только
 // в стенде, для сравнения: на складе (Xiaomi 14, 24.12.2026) он не прочитал ни одного линейного кода.
-// Оба берут кадр видео и отдают одно и то же: { ms, parts, source, results: [{ text, format, symbologyId?, contentType?, points }] }.
+// Оба берут кадр видео и отдают одно и то же: { ms, parts, source, white?, results: [{ text, format, symbologyId?, contentType?, points }] }.
+// white — яркость светлого в кадре, 0–255; встроенный распознаватель её не отдаёт.
 
 /** Имена видов кодов у встроенного распознавателя и у zxing. */
 const NATIVE_FORMATS = { datamatrix: 'data_matrix', code128: 'code_128', ean13: 'ean_13', ean8: 'ean_8', itf: 'itf', qrcode: 'qr_code' };
@@ -247,7 +248,7 @@ export class ZxingDecoder {
     const copy = copied + m.copyMs;
     // wait — передача туда и обратно: растёт, когда занята сама страница.
     const wait = Math.max(0, ms - copy - m.matrixMs - m.linearMs);
-    return { ms, parts: { copy, matrix: m.matrixMs, linear: m.linearMs, wait }, source: m.source || 'холст', results: m.results };
+    return { ms, parts: { copy, matrix: m.matrixMs, linear: m.linearMs, wait }, source: m.source || 'холст', white: m.white, results: m.results };
   }
 
   dispose() {

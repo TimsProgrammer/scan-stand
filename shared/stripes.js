@@ -274,6 +274,22 @@
    */
   const SHARPEN = [[0, 1], [0.6, 1], [1.5, 1], [1, 2], [3, 2]];
 
+  /** Мягкая резкость. Сильная вытягивает и то, чего в размытом коде уже нет; мягкая почти не ошибается. */
+  const MILD = [[0, 1], [0.3, 1], [0.6, 1]];
+
+  /**
+   * По скольку точек вдоль штриха складывать. Вдоль него яркость одна и та же, поэтому сумма гасит шум — а в полумраке
+   * кадр шумный, и без длинных сумм код не прочитать. Но у этикетки, снятой сбоку, штрихи наклонены, и длинная сумма их
+   * смазывает: тогда выручает короткая. Что нужно этому кадру, заранее не известно, поэтому в полосе есть все три.
+   */
+  const SUMS = [3, 9, 27];
+
+  /** Больше строк кадра на один код не берём: шум и так погашен, а время идёт. */
+  const MAX_LINES = 120;
+
+  /** Накопленные суммы строк. Память выделяется один раз: новая на каждый кадр — это мегабайты мусора в секунду. */
+  let sums = new Float32Array(0);
+
   /** Резкость вдоль кода: узкие штрихи, которые размыла камера, снова отделяются от соседних. */
   function sharpen(line, r, amount) {
     const src = line.slice();
@@ -322,10 +338,11 @@
   /**
    * Код, переписанный ровной полосой: слева направо, штрихи сверху вниз.
    * @param {object} code полоса из split() после refine()
+   * @param {number[][]} kinds виды резкости, строки чередуются по ним: SHARPEN или MILD
    * @returns {{data: Uint8ClampedArray, width: number, height: number, toFrame: (x: number, y: number) => {x: number, y: number}}}
    *   data — RGBA, как его принимает zxing; toFrame переводит точку полосы обратно в кадр
    */
-  function straighten(gray, w, h, code) {
+  function straighten(gray, w, h, code, kinds) {
     const ux = Math.cos(code.angle);
     const uy = Math.sin(code.angle);
     // Поля: zxing нужны чистые поля по краям кода, а крайние клетки участка могли в него не попасть.
@@ -336,32 +353,37 @@
     const width = Math.round(span * k);
     const height = Math.max(15, Math.min(40, Math.round(code.height / 3)));
     const tall = code.height * 0.94;
-    // Соседние строки кадра складываются: вдоль штриха яркость одна и та же, а шум гасится. Только соседние: у этикетки,
-    // снятой под углом, штрихи наклонены, и сумма далёких строк их бы смазала.
-    const sub = 3;
+    // Строка sums — сумма всех строк кода выше неё: сложить любой их ряд — это одно вычитание.
+    const lines = Math.max(height, Math.min(MAX_LINES, Math.round(tall)));
+    if (sums.length < (lines + 1) * width) sums = new Float32Array((lines + 1) * width);
+    sums.fill(0, 0, width);
+    for (let l = 0; l < lines; l++) {
+      const v = tall * ((l + 0.5) / lines - 0.5);
+      let x = code.cx - (span / 2) * ux - v * uy;
+      let y = code.cy - (span / 2) * uy + v * ux;
+      const dx = ux / k;
+      const dy = uy / k;
+      for (let i = l * width, end = i + width; i < end; i++, x += dx, y += dy) {
+        const cx = x < 0 ? 0 : x > w - 1.001 ? w - 1.001 : x;
+        const cy = y < 0 ? 0 : y > h - 1.001 ? h - 1.001 : y;
+        const x0 = cx | 0;
+        const y0 = cy | 0;
+        const fx = cx - x0;
+        const fy = cy - y0;
+        const p = y0 * w + x0;
+        sums[i + width] = sums[i] + (gray[p] * (1 - fx) + gray[p + 1] * fx) * (1 - fy) + (gray[p + w] * (1 - fx) + gray[p + w + 1] * fx) * fy;
+      }
+    }
     const reach = 2 * k * code.length * MIDDLE / code.bars;
     const data = new Uint8ClampedArray(width * height * 4);
     const line = new Float32Array(width);
     for (let row = 0; row < height; row++) {
-      line.fill(0);
-      for (let s = 0; s < sub; s++) {
-        const v = tall * ((row + 0.5) / height - 0.5) + s - 1;
-        let x = code.cx - (span / 2) * ux - v * uy;
-        let y = code.cy - (span / 2) * uy + v * ux;
-        const dx = ux / k;
-        const dy = uy / k;
-        for (let i = 0; i < width; i++, x += dx, y += dy) {
-          const cx = x < 0 ? 0 : x > w - 1.001 ? w - 1.001 : x;
-          const cy = y < 0 ? 0 : y > h - 1.001 ? h - 1.001 : y;
-          const x0 = cx | 0;
-          const y0 = cy | 0;
-          const fx = cx - x0;
-          const fy = cy - y0;
-          const p = y0 * w + x0;
-          line[i] += (gray[p] * (1 - fx) + gray[p + 1] * fx) * (1 - fy) + (gray[p + w] * (1 - fx) + gray[p + w + 1] * fx) * fy;
-        }
-      }
-      const [amount, wide] = SHARPEN[row % SHARPEN.length];
+      const middle = ((row + 0.5) / height) * lines;
+      const half = (SUMS[((row / kinds.length) | 0) % SUMS.length] * lines) / tall / 2;
+      const from = Math.max(0, Math.round(middle - half));
+      const to = Math.max(from + 1, Math.min(lines, Math.round(middle + half)));
+      for (let i = 0, a = from * width, b = to * width; i < width; i++, a++, b++) line[i] = sums[b] - sums[a];
+      const [amount, wide] = kinds[row % kinds.length];
       if (amount) sharpen(line, Math.round(k * wide), amount);
       level(line, reach);
       let q = row * width * 4;
@@ -383,18 +405,15 @@
     };
   }
 
-  /**
-   * Можно ли верить прочитанному. У Code 128 своя надёжная проверка, а контрольная цифра штрих-кода товара пропускает
-   * каждую десятую ошибку, и размытый код может раз за разом читаться одинаково неверно. Поэтому такой код должен
-   * совпасть в стольких строках, сколько один вид резкости дать не может.
-   */
-  const sure = (r, rows) => r.format === 'Code128' || r.lineCount > rows / SHARPEN.length;
-
   /** Сколько полос кадра проверять. На фото коробок со склада настоящий код всегда был самой сильной из них. */
   const MAX_CODES = 5;
 
   /**
    * Все линейные коды кадра.
+   *
+   * У Code 128 своя надёжная проверка, а контрольная цифра штрих-кода товара пропускает каждую десятую ошибку, и размытый
+   * код может раз за разом читаться одинаково неверно. Поэтому такой код принимается, если он совпал больше чем в трети
+   * строк (на 34 тысячах кадров ложный набирал не больше 29%) или если то же самое прочитала мягкая резкость.
    * @param {Uint8Array|Uint8ClampedArray} gray яркость, w×h
    * @param {(strip: {data: Uint8ClampedArray, width: number, height: number}) => Promise<object[]>} readStrip
    *   чем читать ровную полосу: zxing с настройками linearOptions()
@@ -406,10 +425,15 @@
     const found = new Map();
     for (const code of codes.slice(0, MAX_CODES)) {
       if (!refine(gray, w, h, code)) continue;
-      const strip = straighten(gray, w, h, code);
+      const strip = straighten(gray, w, h, code, SHARPEN);
+      let mild = null;
       for (const r of await readStrip(strip)) {
         const key = r.format + ' ' + r.text;
-        if (found.has(key) || !sure(r, strip.height)) continue;
+        if (found.has(key)) continue;
+        if (r.format !== 'Code128' && r.lineCount <= strip.height / 3) {
+          mild = mild || await readStrip(straighten(gray, w, h, code, MILD));
+          if (!mild.some((m) => m.format === r.format && m.text === r.text)) continue;
+        }
         const x0 = r.position.topLeft.x;
         const x1 = r.position.topRight.x;
         found.set(key, {

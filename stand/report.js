@@ -7,6 +7,8 @@ import { maskKey, shapeOf, kindLabel, formatLabel, expiryLabel } from '../shared
 import { median } from '../shared/scan-session.js';
 
 const KIND_ORDER = ['box', 'unit', 'gtin', 'other'];
+/** Отчёт присылают одним сообщением Telegram, а в нём 4096 знаков. */
+const MAX_CHARS = 4000;
 
 export function num(value, digits = 0) {
   if (!Number.isFinite(value)) return '—';
@@ -37,6 +39,39 @@ function partsText(parts) {
   return PARTS.filter(([name]) => parts && parts[name] !== undefined).map(([name, label]) => `${label} ${num(parts[name])}`).join(', ');
 }
 
+/** Частота: мелкая — с десятыми, иначе 5,1 и 5,4 не различить. */
+function fpsText(fps) {
+  return fps === null || fps === undefined ? '—' : num(fps, fps < 9.95 ? 1 : 0);
+}
+
+/** Ход сеанса: с какой минуты стало хуже и где теряются кадры. */
+function timelineLines(rows) {
+  let from = 0;
+  return rows.map((r) => {
+    const span = `${num(from / 1000)}–${num(r.endMs / 1000)} с`;
+    from = r.endMs;
+    return ' ' + [
+      `${span}: ${fpsText(r.shot)} / ${fpsText(r.came)} / ${fpsText(r.read)}`,
+      r.decodeMs ? `${num(r.decodeMs)} мс` : null,
+      r.white ? `ярк. ${num(r.white)}` : null,
+      r.torch ? 'фонарик' : null,
+      ...new Set(r.marks),
+    ].filter(Boolean).join('; ');
+  });
+}
+
+/** Когда кадров стало мало и что из испробованного помогло. */
+function dropText(d, startHz) {
+  const seen = [
+    d.shotFps === null || d.shotFps === undefined ? null : `от камеры — ${fpsText(d.shotFps)}`,
+    d.stepMs ? `промежуток ${num(d.stepMs)} мс (${num(d.stepFrom)}–${num(d.stepTo)})` : null,
+    d.screenHz ? `экран обновляется ${num(d.screenHz)} ${plural(Math.round(d.screenHz), 'раз', 'раза', 'раз')} в секунду` + (startHz ? `, в начале — ${num(startHz)}` : '') : null,
+  ].filter(Boolean).join(', ');
+  const tried = d.tried.map((t) => `${t.name} — ${t.fps === null ? 'не вышло' : fpsText(t.fps)}`).join('; ');
+  return ` — на ${num(d.atMs / 1000)}-й секунде: ${fpsText(d.fps)} вместо ${fpsText(d.best)}${seen && '; ' + seen}. ` +
+    (tried ? `${tried} — ${d.helped ? 'помогло' : 'не помогло'}` : 'Ничего испробовать не успела');
+}
+
 function formatsOf(item) {
   return [...item.formats].sort().map(formatLabel).join(' + ');
 }
@@ -52,11 +87,13 @@ function formatsOf(item) {
  * @param {{w: number, h: number}|null} d.area размер распознаваемой области в точках
  * @param {object} d.frames итог FrameStats.summary()
  * @param {{count: number, maxMs: number}|null} [d.stalls] сколько раз замирала сама страница; null — браузер не измеряет
- * @param {{off: number, on: number}} [d.rate] итог CameraRate.summary(): что отдаёт сама камера
+ * @param {{off: number, on: number, offMs: number, onMs: number}} [d.rate] итог CameraRate.summary(): что отдаёт сама камера
+ * @param {import('../shared/camera-watch.js').Timeline} [d.line] ход сеанса
+ * @param {number} [d.startHz] как часто обновлялся экран в начале работы
+ * @param {object[]} [d.drops] когда кадров становилось мало: atMs, итог замера, screenHz, tried — что пробовали, helped
  * @param {{barPx: number[], boxSide: number[], unitSide: number[]}} [d.sizes] размеры прочитанных кодов в кадре
  * @param {import('../shared/scan-session.js').ScanSession} d.session
  * @param {number|null} d.firstReadMs время от включения камеры до первого принятого кода
- * @param {number} [d.listLimit]
  */
 export function buildReport(d) {
   const lines = [];
@@ -128,10 +165,15 @@ export function buildReport(d) {
   // Камера отдаёт больше, чем разобрано, — не успевает страница; столько же — больше взять неоткуда.
   const rate = d.rate || {};
   const rates = [
-    rate.off ? `без фонарика — ${num(rate.off, 1)}` : null,
-    rate.on ? `с фонариком — ${num(rate.on, 1)}` : null,
+    rate.off ? `без фонарика — ${num(rate.off, 1)} (за ${num(rate.offMs / 1000)} с)` : null,
+    rate.on ? `с фонариком — ${num(rate.on, 1)} (за ${num(rate.onMs / 1000)} с)` : null,
   ].filter(Boolean);
   lines.push('Камера отдаёт кадров в секунду: ' + (rates.join(', ') || 'не измерено'));
+  if (d.drops && d.drops.length) {
+    const shown = d.drops.slice(-2);
+    lines.push(`Кадров становилось мало — ${d.drops.length} ${plural(d.drops.length, 'раз', 'раза', 'раз')}` +
+      (shown.length < d.drops.length ? `, последние ${shown.length}:` : ':'), ...shown.map((x) => dropText(x, d.startHz)));
+  }
 
   const sz = d.sizes || {};
   const sizeParts = [];
@@ -194,19 +236,33 @@ export function buildReport(d) {
       (g.extra.size ? '; на этикетке есть: ' + [...g.extra].join(', ') : ''));
   }
 
-  // Столько, чтобы отчёт помещался в одно сообщение Telegram (4096 знаков).
-  const limit = d.listLimit || 15;
+  const roomLeft = () => MAX_CHARS - lines.join('\n').length;
+  // Ход сеанса — сколько строк помещается: длинный сворачивается крупнее.
+  for (const limit of d.line && d.line.rows.length ? [16, 12, 8, 4] : []) {
+    const course = ['Ход сеанса (кадров в секунду: от камеры / дошло / разобрано):', ...timelineLines(d.line.summary(limit))];
+    if (course.length > 1 && course.join('\n').length < roomLeft()) {
+      lines.push(...course);
+      break;
+    }
+  }
+
+  // Последние коды — на оставшееся место, но не больше 15.
   const list = s.list();
   if (list.length) {
-    lines.push(`Последние коды (${Math.min(limit, list.length)} из ${list.length}):`);
-    for (const item of list.slice(-limit).reverse()) {
+    const shown = [];
+    let room = roomLeft() - 40;
+    for (const item of list.slice(-15).reverse()) {
       const extra = [];
       if (item.parsed.batch) extra.push('серия ' + item.parsed.batch);
       if (item.parsed.expiry) extra.push('срок ' + (expiryLabel(item.parsed.expiry) || item.parsed.expiry));
       if (item.parsed.count) extra.push(item.parsed.count + ' шт.');
-      lines.push(` ${item.n}. ${kindLabel(item.kind)} ${maskKey(item.parsed)} · ${formatsOf(item)} · видели ${item.sightings} ${plural(item.sightings, 'раз', 'раза', 'раз')}` +
-        (extra.length ? ' · ' + extra.join(', ') : ''));
+      const line = ` ${item.n}. ${kindLabel(item.kind)} ${maskKey(item.parsed)} · ${formatsOf(item)} · видели ${item.sightings} ${plural(item.sightings, 'раз', 'раза', 'раз')}` +
+        (extra.length ? ' · ' + extra.join(', ') : '');
+      room -= line.length + 1;
+      if (room < 0) break;
+      shown.push(line);
     }
+    if (shown.length) lines.push(`Последние коды (${shown.length} из ${list.length}):`, ...shown);
   }
   return lines.join('\n');
 }

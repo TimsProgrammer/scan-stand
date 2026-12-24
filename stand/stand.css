@@ -83,6 +83,17 @@ h3 { font-size: 15px; margin: 16px 0 4px; }
 }
 #cam.full #guide { display: none; }
 
+/* Черта бежит по картинке: пока на экране что-то движется, телефон не обновляет его реже. */
+#cam.lively::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-top: 2px solid rgba(47, 191, 113, .7);
+  pointer-events: none;
+  animation: sweep 2.4s linear infinite alternate;
+}
+@keyframes sweep { to { transform: translateY(100%); } }
+
 #camControls {
   position: absolute;
   left: 8px;
@@ -166,7 +177,8 @@ button:disabled { opacity: .5; }
 }
 #speed b { color: var(--text); font-variant-numeric: tabular-nums; }
 
-#passLine, #error, #updateBar { margin: 8px 2px 0; font-size: 14px; }
+#passLine, #error, #camNote, #updateBar { margin: 8px 2px 0; font-size: 14px; }
+#camNote { margin-bottom: 8px; padding-left: 10px; border-left: 5px solid var(--dup); }
 #updateBar { margin-bottom: 8px; padding: 8px 12px; border-radius: 10px; background: var(--panel); border-left: 5px solid var(--dup); }
 #error { color: var(--bad); }
 

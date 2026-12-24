@@ -7,13 +7,14 @@
 import { maskKey, kindLabel, formatLabel, expiryLabel, parseScan, isLinearFormat, formatId } from '../shared/scan-core.js';
 import { ScanSession, FrameStats, CameraRate, median } from '../shared/scan-session.js';
 import { probeNative, NativeDecoder, ZxingDecoder, computeArea } from '../shared/decoders.js';
+import { CameraSample, DropWatch, Timeline } from '../shared/camera-watch.js';
 import { buildReport, num } from './report.js';
 
-const VERSION = '0.3';
+const VERSION = '0.5';
 /** Свои файлы страницы: когда выходит новая версия, они берутся заново все сразу. */
 const PAGE_FILES = [
   './', 'stand.css', 'stand.js', 'report.js', '../shared/scan-core.js', '../shared/scan-session.js', '../shared/decoders.js',
-  '../shared/decoder-worker.js', '../shared/stripes.js',
+  '../shared/decoder-worker.js', '../shared/stripes.js', '../shared/camera-watch.js',
 ];
 const $ = (id) => document.getElementById(id);
 
@@ -22,13 +23,65 @@ const DEFAULT_SETTINGS = {
 };
 const RESOLUTIONS = { 720: [1280, 720], 1080: [1920, 1080], max: [3840, 2160] };
 
+/** Распознаём не чаще 16 раз в секунду: чтению этого хватает, а телефон греется меньше. */
+const READ_GAP_MS = 60;
+const RARE_READ_GAP_MS = 200;
+/** Насколько темнее просим снимать: вчетверо. Выдержка короче — кадров больше, если мешает темнота. */
+const DARKER = -2;
+/** Средство начинает действовать; потом — замер. */
+const SETTLE_MS = 1000;
+const MEASURE_MS = 2000;
+/** Во столько раз больше кадров — значит, помогло. */
+const BETTER = 1.5;
+/** Ничего не помогло — следующая попытка через минуту, потом через две, четыре: дело, видимо, в самом телефоне. */
+const REST_MS = 60000;
+
+/**
+ * Что делать, когда кадров стало мало. Почему телефон через несколько минут отдаёт их всё реже, на компьютере не узнать.
+ * Поэтому страница пробует средства по одному, оставляет то, которое помогло, и всё это пишет в отчёт.
+ * on — применить, off — вернуть как было (нет — средство разовое), fits — есть ли смысл пробовать.
+ */
+const REMEDIES = [
+  {
+    name: 'чаще обновлять экран',
+    fits: (d) => d.screenHz < 45,
+    on: () => el.cam.classList.add('lively'),
+    off: () => el.cam.classList.remove('lively'),
+  },
+  {
+    name: 'распознавать реже',
+    on: () => { state.readGap = RARE_READ_GAP_MS; },
+    off: () => { state.readGap = READ_GAP_MS; },
+  },
+  {
+    name: 'включить камеру заново',
+    on: async () => {
+      const size = state.size;
+      await askSize(size === '720' ? '1080' : '720');
+      await askSize(size);
+    },
+  },
+  {
+    name: 'снимать темнее',
+    fits: () => !!state.caps.exposureCompensation,
+    on: () => askDarker(Math.max(DARKER, state.caps.exposureCompensation.min)),
+    off: () => askDarker(0),
+  },
+  {
+    name: 'уменьшить картинку до 1280×720',
+    fits: () => state.settings.resolution !== '720',
+    on: () => askSize('720'),
+    off: () => askSize(state.settings.resolution),
+  },
+];
+
 const el = {
   cam: $('cam'), video: $('video'), overlay: $('overlay'), guide: $('guide'), camControls: $('camControls'),
   torchBtn: $('torchBtn'), zoomBtns: $('zoomBtns'), cameraBtn: $('cameraBtn'), placeholder: $('camPlaceholder'),
   startBtn: $('startBtn'), camHint: $('camHint'), now: $('now'), env: $('env'), error: $('error'),
   cBox: $('cBox'), cUnit: $('cUnit'), cOther: $('cOther'), cDup: $('cDup'),
   sFrame: $('sFrame'), sFps: $('sFps'), sGap: $('sGap'), passLine: $('passLine'),
-  stopBtn: $('stopBtn'), passBtn: $('passBtn'), reportBtn: $('reportBtn'), settingsBtn: $('settingsBtn'),
+  camNote: $('camNote'), stopBtn: $('stopBtn'), passBtn: $('passBtn'), reportBtn: $('reportBtn'), settingsBtn: $('settingsBtn'),
   resetBtn: $('resetBtn'), list: $('list'), listEmpty: $('listEmpty'),
   reportPanel: $('reportPanel'), reportText: $('reportText'), copyBtn: $('copyBtn'), shareBtn: $('shareBtn'),
   reportClose: $('reportClose'), copyNote: $('copyNote'),
@@ -48,6 +101,30 @@ const state = {
   stalls: null,
   /** Размер кодов в кадре, каким его видит распознаватель: по нему понятно, хватает ли камере разрешения. */
   sizes: { barPx: [], boxSide: [], unitSide: [] },
+  /** Ход сеанса по времени. */
+  line: new Timeline(),
+  /** Как часто обновлялся экран в начале работы: есть с чем сравнить, когда кадров станет мало. */
+  startHz: 0,
+  watch: new DropWatch(),
+  /** Когда кадров становилось мало, что страница пробовала и что помогло. */
+  drops: [],
+  /** Сейчас подбирается средство: { sample }. */
+  rescue: null,
+  /** Средства, которые действуют сейчас, и то, что помогло последним. */
+  active: new Set(),
+  helped: null,
+  /** Ничего не помогло: сколько раз подряд и до какого времени больше не пробуем. */
+  failures: 0,
+  restUntil: 0,
+  /** Какую картинку просим у камеры: из настроек или, если так помогло, меньшую. */
+  size: '',
+  /** Насколько темнее обычного просим снимать; null — ни разу не просили, и камеру не трогаем. */
+  darker: null,
+  readGap: READ_GAP_MS,
+  nextReadAt: 0,
+  /** Номер последнего показанного кадра и сколько кадров разобрано. */
+  presented: 0,
+  read: 0,
   native: { supported: [], reason: 'не проверялся' },
   decoder: null,
   decoderInfo: { kind: '', version: '', initMs: 0 },
@@ -74,10 +151,19 @@ state.session = new ScanSession({ confirmReads: state.settings.confirmReads });
 const rows = new Map();
 let idleTimer = 0;
 let flashTimer = 0;
+let noteTimer = 0;
 let lastBadSignalAt = 0;
 let audio = null;
 let wakeLock = null;
 let building = null;
+
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/** Кадров много, а текст меняется редко: лишняя работа греет телефон. */
+function setText(node, value) {
+  const text = String(value);
+  if (node.textContent !== text) node.textContent = text;
+}
 
 // ---------- настройки ----------
 
@@ -194,17 +280,26 @@ function flash(kind) {
   flashTimer = setTimeout(() => el.cam.classList.remove('flash-ok', 'flash-dup', 'flash-bad'), 350);
 }
 
-function say(text, tone) {
-  el.now.textContent = text;
+/** @param {boolean} [stay] держать, пока не появится что-то новое */
+function say(text, tone, stay) {
+  setText(el.now, text);
   el.now.className = 'now ' + (tone || 'idle');
   clearTimeout(idleTimer);
-  if (tone) {
+  if (tone && !stay) {
     idleTimer = setTimeout(() => {
       el.now.textContent = 'Наведите камеру на код';
       el.now.className = 'now idle';
       clearOverlay();
     }, 1500);
   }
+}
+
+/** Что происходит с самой камерой — отдельной строкой, чтобы не затирать прочитанное. @param {number} [ms] сколько держать */
+function note(text, ms) {
+  clearTimeout(noteTimer);
+  setText(el.camNote, text);
+  el.camNote.hidden = !text;
+  if (ms) noteTimer = setTimeout(() => note(''), ms);
 }
 
 function showError(text) {
@@ -252,9 +347,13 @@ function cameraErrorText(err) {
   return 'Камера не включилась: ' + ((err && err.message) || name || 'неизвестная причина');
 }
 
+function wantedSize(resolution) {
+  const [w, h] = RESOLUTIONS[resolution] || RESOLUTIONS[1080];
+  return { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } };
+}
+
 async function openStream() {
-  const [w, h] = RESOLUTIONS[state.settings.resolution] || RESOLUTIONS[1080];
-  const video = { width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } };
+  const video = wantedSize(state.settings.resolution);
   const chosen = state.cameras[state.cameraIndex];
   if (chosen && chosen.deviceId) video.deviceId = { exact: chosen.deviceId };
   else video.facingMode = { ideal: 'environment' };
@@ -281,6 +380,7 @@ async function startCamera() {
     stopStream();
     await ensureDecoder();
     const stream = await openStream();
+    forgetRemedies();
     state.stream = stream;
     state.track = stream.getVideoTracks()[0];
     state.track.addEventListener('ended', () => { if (state.stream === stream) pauseScanning('Камера отключилась.'); });
@@ -290,11 +390,13 @@ async function startCamera() {
     await readCapabilities();
     // Android отдаёт фонарик и приближение не сразу после включения.
     setTimeout(() => { if (state.stream === stream) readCapabilities(); }, 700);
+    setTimeout(async () => { if (state.stream === stream && !state.startHz) state.startHz = await screenRate(); }, 3000);
     el.placeholder.hidden = true;
     el.camControls.hidden = false;
     el.stopBtn.hidden = false;
     el.stopBtn.textContent = 'Стоп';
     state.cameraStartedAt = performance.now();
+    if (state.line.rows.length) state.line.mark('включили');
     state.decodeErrors = 0;
     state.running = true;
     state.loop++;
@@ -314,6 +416,10 @@ function stopStream() {
   state.running = false;
   state.frames.pause();
   state.rate.pause();
+  state.line.pause();
+  state.rescue = null;
+  state.presented = 0;
+  note('');
   if (state.stream) for (const t of state.stream.getTracks()) t.stop();
   state.stream = null;
   state.track = null;
@@ -374,7 +480,26 @@ async function applyCameraSettings() {
   if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) sets.push({ focusMode: 'continuous' });
   if (hasZoom(caps) && state.zoom) sets.push({ zoom: state.zoom });
   if (caps.torch) sets.push({ torch: state.torchOn });
+  if (state.darker !== null && caps.exposureCompensation) sets.push({ exposureCompensation: state.darker });
   if (sets.length) await track.applyConstraints({ advanced: sets });
+}
+
+/** Снимаем темнее — показываем как обычно: человеку нужно видеть, куда он навёл. Распознаватель берёт сам кадр, а не экран. */
+async function askDarker(level) {
+  state.darker = level;
+  await applyCameraSettings();
+  el.video.style.filter = level < 0 ? `brightness(${(2 ** (-level / 2.2)).toFixed(2)})` : '';
+}
+
+/**
+ * Другой размер картинки. Камера при этом останавливается и запускается снова, а разрешения не спрашивает: на новое
+ * включение камеры Telegram в Android каждый раз отвечает вопросом.
+ */
+async function askSize(resolution) {
+  state.size = resolution;
+  await state.track.applyConstraints(wantedSize(resolution));
+  // Запущенная заново камера не помнит ни фонарика, ни приближения.
+  await applyCameraSettings();
 }
 
 function renderCameraControls() {
@@ -446,6 +571,126 @@ function releaseWakeLock() {
   wakeLock = null;
 }
 
+// ---------- кадров стало мало ----------
+
+/** Камеру включил человек: она снова снимает как обычно. Что помогало раньше, страница помнит. */
+function forgetRemedies() {
+  state.watch.reset();
+  state.active.clear();
+  state.failures = 0;
+  state.restUntil = 0;
+  state.size = state.settings.resolution;
+  state.readGap = READ_GAP_MS;
+  state.darker = null;
+  el.video.style.filter = '';
+  el.cam.classList.remove('lively');
+}
+
+/** Сколько кадров браузер получил от камеры. Больше, чем дошло до страницы, — кадры теряются по дороге. */
+function shotFrames() {
+  try { return state.track.stats.totalFrames; } catch { return undefined; }
+}
+
+/** Как часто обновляется экран: телефон, которого не касаются, обновляет его реже. */
+function screenRate() {
+  return new Promise((resolve) => {
+    let first = 0;
+    let count = 0;
+    const step = (now) => {
+      if (count++) {
+        if (now - first >= 300) return resolve((count - 1) * 1000 / (now - first));
+      } else {
+        first = now;
+      }
+      return requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+}
+
+/** Кадров стало мало: пробуем средства по одному, пока какое-нибудь не поможет. Сканирование при этом идёт. */
+async function rescue(drop) {
+  const run = { sample: new CameraSample() };
+  // Камеру выключили — дальше пробовать не на чем; включат — она начнёт с обычных настроек.
+  const alive = () => state.rescue === run && state.running;
+  const attempt = async (action) => {
+    let timer = 0;
+    try {
+      await Promise.race([action(), new Promise((_, fail) => { timer = setTimeout(() => fail(new Error('нет ответа')), 6000); })]);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  state.rescue = run;
+  const entry = { atMs: state.line.activeMs, ...drop, tried: [], helped: false };
+  state.drops.push(entry);
+  state.line.mark('мало кадров');
+  const said = `Камера стала отдавать меньше кадров: ${num(drop.fps)} в секунду.`;
+  note(said + ' Ищу, что поможет, — сканируйте дальше.');
+  entry.screenHz = await screenRate();
+  const usable = REMEDIES.filter((r) => !state.active.has(r) && (!r.fits || r.fits(entry)));
+  // Помогло в прошлый раз — начинаем с этого.
+  usable.sort((a, b) => (b === state.helped) - (a === state.helped));
+  for (const r of usable) {
+    if (!alive()) return;
+    note(`${said} Пробую: ${r.name}. Сканируйте дальше.`);
+    const applied = await attempt(async () => r.on());
+    if (applied) {
+      await sleep(SETTLE_MS);
+      run.sample.restart();
+      await sleep(MEASURE_MS);
+    }
+    if (!alive()) return;
+    const fps = applied ? run.sample.summary(performance.now()).fps : null;
+    entry.helped = fps !== null && fps >= Math.max(drop.fps * BETTER, 5);
+    entry.tried.push({ name: r.name, fps });
+    if (entry.helped) {
+      if (r.off) state.active.add(r);
+      state.helped = r;
+      state.line.mark('помогло');
+      note(`Помогло: ${r.name}. Кадров в секунду — ${num(fps)}.`, 6000);
+      break;
+    }
+    if (r.off) await attempt(async () => r.off());
+  }
+  if (!alive()) return;
+  if (entry.helped) {
+    state.failures = 0;
+  } else {
+    const rest = REST_MS * 2 ** state.failures++;
+    state.restUntil = performance.now() + rest;
+    note('Кадров всё ещё мало: всё, что умеет страница, не помогло. Нажмите «Отчёт» и пришлите его.', rest);
+  }
+  state.rescue = null;
+  state.watch.pause();
+}
+
+/** Очередной кадр камеры, дошедший до страницы. */
+function cameraFrame(meta, now) {
+  state.presented = meta.presentedFrames;
+  state.rate.frame(meta.presentedFrames, now, state.torchOn);
+  if (state.rescue) {
+    state.rescue.sample.arrived(meta.presentedFrames, meta.mediaTime, now);
+  } else if (now > state.restUntil) {
+    const drop = state.watch.frame(meta.presentedFrames, meta.mediaTime, now, shotFrames());
+    if (drop) rescue(drop);
+  }
+}
+
+function everySecond() {
+  refreshSpeed();
+  // Номеров кадров нет — браузер старый: ни хода сеанса, ни наблюдения.
+  if (!state.running || !state.presented) return;
+  const now = performance.now();
+  state.line.tick(now, { shot: shotFrames(), came: state.presented, read: state.read }, state.torchOn);
+  if (state.rescue || now <= state.restUntil) return;
+  const drop = state.watch.silent(now);
+  if (drop) rescue(drop);
+}
+
 // ---------- кадр ----------
 
 function schedule(loop) {
@@ -456,10 +701,12 @@ function schedule(loop) {
 
 async function tick(loop, meta) {
   if (!state.running || loop !== state.loop) return;
-  if (meta && meta.presentedFrames) state.rate.frame(meta.presentedFrames, performance.now(), state.torchOn);
-  if (state.busy || el.video.readyState < 2) { schedule(loop); return; }
+  const cameAt = performance.now();
+  if (meta && meta.presentedFrames) cameraFrame(meta, cameAt);
+  if (state.busy || el.video.readyState < 2 || cameAt < state.nextReadAt) { schedule(loop); return; }
   const area = computeArea(el.video, state.settings.roi ? el.guide : null);
   if (!area || !state.decoder) { schedule(loop); return; }
+  state.nextReadAt = Math.max(state.nextReadAt + state.readGap, cameAt);
   state.busy = true;
   try {
     const out = await state.decoder.decodeVideo(el.video, area);
@@ -468,6 +715,8 @@ async function tick(loop, meta) {
     const now = performance.now();
     state.area = area;
     state.source = out.source;
+    state.read++;
+    state.line.decoded(out.ms, out.results.length ? out.white : undefined);
     state.frames.frame(out.ms, out.results.length, now, out.parts, state.rate.recentFps());
     state.decodeErrors = 0;
     handleResults(out.results, area, now);
@@ -628,6 +877,9 @@ function addRow(item) {
     span.className = cls;
     li.appendChild(span);
   }
+  const main = li.children[1];
+  main.append(document.createElement('span'), document.createElement('span'));
+  main.lastElementChild.className = 'sub';
   rows.set(item.key, li);
   el.list.prepend(li);
   updateRow(item);
@@ -643,27 +895,24 @@ function updateRow(item) {
   const li = rows.get(item.key);
   if (!li) return;
   const [n, main, seen] = li.children;
-  n.textContent = item.n;
+  setText(n, item.n);
   const p = item.parsed;
   const extra = [[...item.formats].sort().map(formatLabel).join(' + ')];
   if (p.batch) extra.push('серия ' + p.batch);
   if (p.expiry) extra.push('срок ' + (expiryLabel(p.expiry) || p.expiry));
   if (p.count) extra.push(p.count + ' шт.');
-  main.textContent = `${ICON[item.kind] || ''} ${describe(item)}`;
-  const sub = document.createElement('span');
-  sub.className = 'sub';
-  sub.textContent = extra.join(' · ');
-  main.appendChild(sub);
-  seen.textContent = '×' + item.sightings;
+  setText(main.firstElementChild, `${ICON[item.kind] || ''} ${describe(item)}`);
+  setText(main.lastElementChild, extra.join(' · '));
+  setText(seen, '×' + item.sightings);
   li.classList.toggle('second', item.passes.size > 1);
 }
 
 function refreshCounters() {
   const c = state.session.counts();
-  el.cBox.textContent = c.box;
-  el.cUnit.textContent = c.unit;
-  el.cOther.textContent = c.gtin + c.other;
-  el.cDup.textContent = c.duplicates;
+  setText(el.cBox, c.box);
+  setText(el.cUnit, c.unit);
+  setText(el.cOther, c.gtin + c.other);
+  setText(el.cDup, c.duplicates);
   if (state.session.pass === 2) {
     const cmp = state.session.comparePasses();
     const first = cmp.both.length + cmp.onlyFirst.length;
@@ -678,12 +927,12 @@ function refreshCounters() {
 
 function refreshSpeed() {
   const f = state.frames.summary();
-  el.sFrame.textContent = f.frames ? num(f.medianMs) : '—';
-  // Пока камера работает — за последние секунды: сразу видно, если телефон начал застревать. В отчёте — за всё время.
-  const fps = (state.running && state.frames.recentFps()) || f.fps;
-  el.sFps.textContent = f.frames > 1 ? num(fps, 1) : '—';
+  setText(el.sFrame, f.frames ? num(f.medianMs) : '—');
+  // Сколько отдаёт камера за последние секунды: по этому числу видно, плавная ли картинка. В отчёте — весь сеанс.
+  const fps = state.rate.recentFps() || state.frames.recentFps();
+  setText(el.sFps, fps ? num(fps, 1) : '—');
   const iv = state.session.stats.intervals;
-  el.sGap.textContent = iv.length ? num(median(iv) / 1000, 1) : '—';
+  setText(el.sGap, iv.length ? num(median(iv) / 1000, 1) : '—');
 }
 
 /** Замеры начинаются заново: после сброса и после смены распознавателя. */
@@ -692,6 +941,8 @@ function resetMeasures() {
   state.rate.reset();
   if (state.stalls) state.stalls = { count: 0, maxMs: 0 };
   state.sizes = { barPx: [], boxSide: [], unitSide: [] };
+  state.line.reset();
+  state.drops = [];
 }
 
 // ---------- кнопки с подтверждением вторым нажатием ----------
@@ -787,6 +1038,9 @@ async function makeReport() {
     frames: state.frames.summary(),
     stalls: state.stalls,
     rate: state.rate.summary(),
+    line: state.line,
+    startHz: state.startHz,
+    drops: state.drops,
     sizes: state.sizes,
     session: state.session,
     firstReadMs: state.firstReadMs,
@@ -952,7 +1206,7 @@ function wire() {
   window.addEventListener('load', initTelegram);
   el.updateBtn.addEventListener('click', () => location.reload());
   setInterval(refreshCounters, 300);
-  setInterval(refreshSpeed, 1000);
+  setInterval(everySecond, 1000);
   watchStalls();
 }
 

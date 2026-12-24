@@ -69,6 +69,17 @@ function grayOfPixels(pixels, size) {
   return out;
 }
 
+/** Яркость светлого в кадре, то есть самой этикетки: темнее неё 95% точек. По ней видно, не слишком ли темно снимает камера. */
+function whiteOf(light) {
+  const bins = new Uint32Array(256);
+  const step = Math.max(1, light.length >> 12) | 1;
+  for (let i = 0; i < light.length; i += step) bins[light[i]]++;
+  let brighter = Math.ceil(light.length / step) * 0.05;
+  let level = 255;
+  while (level > 0 && (brighter -= bins[level]) > 0) level--;
+  return level;
+}
+
 function toImage(pixels, width, height) {
   return typeof ImageData === 'function' ? new ImageData(pixels, width, height) : { data: pixels, width, height };
 }
@@ -133,7 +144,7 @@ self.onmessage = async (event) => {
       for (const f of found) results.push(plain(f.read, f.points));
     }
     self.postMessage({
-      type: 'result', id: m.id, results, source,
+      type: 'result', id: m.id, results, source, white: whiteOf(light),
       copyMs: copied - started, matrixMs: matrixDone - copied, linearMs: performance.now() - matrixDone,
     });
   } catch (err) {

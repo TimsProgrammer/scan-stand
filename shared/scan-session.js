@@ -289,10 +289,13 @@ export class CameraRate {
     return this.recent.fps();
   }
 
-  /** @returns {{off: number, on: number}} кадров в секунду без фонарика и с ним; 0 — замеров меньше чем за секунду */
+  /**
+   * @returns {{off: number, on: number, offMs: number, onMs: number}} кадров в секунду без фонарика и с ним и за какое
+   * время измерено; 0 кадров — замеров меньше чем за секунду
+   */
   summary() {
     const fps = (side) => (side.ms >= 1000 ? side.frames * 1000 / side.ms : 0);
-    return { off: fps(this.off), on: fps(this.on) };
+    return { off: fps(this.off), on: fps(this.on), offMs: this.off.ms, onMs: this.on.ms };
   }
 }
 
