@@ -149,7 +149,8 @@ export function buildReport(d) {
     (dec.initMs ? `, запуск ${num(dec.initMs)} мс` : '') +
     (!dec.source ? '' : dec.source === 'холст'
       ? '; кадр берётся через холст' + (dec.canvasReason ? ` (${dec.canvasReason})` : '')
-      : `; кадр берётся прямо из видео (${dec.source})`));
+      : `; кадр берётся прямо из видео (${dec.source})`) +
+    (dec.gray === false ? '; серую картинку zxing не берёт, кадр идёт через RGBA' : ''));
   lines.push('Встроенный распознаватель: ' + (dec.nativeSupported && dec.nativeSupported.length
     ? 'читает ' + dec.nativeSupported.join(', ')
     : 'нет' + (dec.nativeReason ? ` (${dec.nativeReason})` : '')));
@@ -168,6 +169,15 @@ export function buildReport(d) {
   lines.push('Кадры: ' + (f.activeMs ? `за ${num(f.activeMs / 1000)} с ` : '') +
     `обработано ${f.frames || 0}, с кодом ${f.framesWithCode || 0}; кадров в секунду — ${num(f.fps, 1)}`);
   if (f.frames) lines.push(`Кадр — ${num(f.medianMs)} мс (95% — до ${num(f.p95Ms)} мс): ${partsText(f.parts)}`);
+  // Телефон медленный: квадратные и линейные коды пробовали искать одновременно.
+  if (dec.threads) {
+    const cam = dec.threads.camera;
+    lines.push(dec.threads.helped
+      ? `Распознавание в два потока: кадр — ${num(dec.threads.after)} мс вместо ${num(dec.threads.before)}`
+      : cam
+        ? `Второй поток распознавания отключён: с ним камера отдавала ${num(cam.after)} кадров в секунду вместо ${num(cam.before)}`
+        : `Второй поток распознавания не помог: кадр — ${num(dec.threads.after)} мс против ${num(dec.threads.before)} в один; отключён`);
+  }
   if (f.slowest) {
     const at = f.slowest;
     lines.push(`Самые медленные 3 секунды — на ${num(at.atMs / 1000)}-й: ${num(at.fps, 1)} кадра в секунду` +

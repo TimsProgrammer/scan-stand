@@ -10,7 +10,7 @@ import { probeNative, NativeDecoder, ZxingDecoder, computeArea } from '../shared
 import { CameraSample, DropWatch, OwnExposure, Timeline } from '../shared/camera-watch.js';
 import { buildReport, num } from './report.js';
 
-const VERSION = '0.7';
+const VERSION = '0.8';
 /** Свои файлы страницы: когда выходит новая версия, они берутся заново все сразу. */
 const PAGE_FILES = [
   './', 'stand.css', 'stand.js', 'report.js', '../shared/scan-core.js', '../shared/scan-session.js', '../shared/decoders.js',
@@ -378,7 +378,7 @@ async function buildDecoder() {
   });
   const info = await decoder.ready();
   state.decoder = decoder;
-  state.decoderInfo = { kind: decoder.kind, version: info.version, initMs: info.ms };
+  state.decoderInfo = { kind: decoder.kind, version: info.version, initMs: info.ms, gray: info.gray };
 }
 
 // ---------- камера ----------
@@ -809,6 +809,9 @@ function cameraFrame(meta, now) {
   state.rate.frame(meta.presentedFrames, now, state.torchOn);
   if (state.rescue) {
     state.rescue.sample.arrived(meta.presentedFrames, meta.mediaTime, now);
+  } else if (state.decoder && state.decoder.trying) {
+    // Проба второго потока распознавания: кадры идут неровно из-за неё, а не из-за камеры.
+    state.watch.pause();
   } else if (now > state.restUntil) {
     const drop = state.watch.frame(meta.presentedFrames, meta.mediaTime, now, shotFrames());
     if (drop) rescue(drop);
@@ -844,6 +847,8 @@ async function tick(loop, meta) {
   if (!area || !state.decoder) { schedule(loop); return; }
   state.nextReadAt = Math.max(state.nextReadAt + state.readGap, cameAt);
   state.busy = true;
+  // Кадры считаются и во время разбора: иначе долгий разбор не отличить от замершей камеры.
+  schedule(loop);
   try {
     const out = await state.decoder.decodeVideo(el.video, area);
     // Пока кадр разбирался, камеру могли выключить — этот кадр уже не к месту.
@@ -853,6 +858,8 @@ async function tick(loop, meta) {
     state.source = out.source;
     state.read++;
     state.line.decoded(out.ms, out.results.length ? out.white : undefined);
+    state.session.frameTook(out.ms);
+    noteThreads();
     keepBright(out.white);
     state.frames.frame(out.ms, out.results.length, now, out.parts, state.rate.recentFps());
     state.decodeErrors = 0;
@@ -865,8 +872,15 @@ async function tick(loop, meta) {
     }
   } finally {
     state.busy = false;
-    schedule(loop);
   }
+}
+
+/** Проба второго потока распознавания закончилась — отметка в ходе сеанса. */
+function noteThreads() {
+  const note = state.decoder && state.decoder.twinNote;
+  if (!note || note === state.threadsNote) return;
+  state.threadsNote = note;
+  state.line.mark(note.helped ? 'два потока' : 'второй поток не помог');
 }
 
 // ---------- что делать с прочитанным ----------
@@ -1175,6 +1189,7 @@ async function makeReport() {
     decoder: {
       ...state.decoderInfo, source: state.source,
       canvasReason: (state.decoder && state.decoder.directError) || '',
+      threads: (state.decoder && state.decoder.twinNote) || null,
       nativeSupported: state.native.supported, nativeReason: state.native.reason,
     },
     settings: state.settings,

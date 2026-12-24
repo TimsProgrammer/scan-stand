@@ -22,10 +22,29 @@ export const DEFAULTS = Object.freeze({
   maxIntervalMs: 10000,
 });
 
+/** Во сколько кадров должны уложиться два чтения одного кода, когда кадр разбирается дольше полусекунды. */
+const SLOW_FRAMES = 3;
+
 export class ScanSession {
   constructor(options = {}) {
     this.opt = { ...DEFAULTS, ...options };
+    /** Сколько длится разбор кадра на этом телефоне, мс: наибольшее из недавних. */
+    this.frameMs = 0;
     this.reset();
+  }
+
+  /**
+   * Очередной кадр разобран за ms. На медленном телефоне между двумя чтениями одного кода проходит больше секунды:
+   * без поправки второе чтение линейного кода опаздывало, а код, с которого камеру не уводили, считался повтором.
+   */
+  frameTook(ms) {
+    // Один долгий кадр раздвигает окна сразу, а сходит на нет за десяток быстрых.
+    this.frameMs = Math.max(ms, this.frameMs * 0.8);
+  }
+
+  /** Окно ms — но не короче трёх кадров этого телефона. */
+  span(ms) {
+    return Math.max(ms, SLOW_FRAMES * this.frameMs);
   }
 
   reset() {
@@ -108,7 +127,7 @@ export class ScanSession {
       item.passes.add(this.pass);
       return { type: 'pass', item, parsed };
     }
-    if (gap >= this.opt.reappearMs) {
+    if (gap >= this.span(this.opt.reappearMs)) {
       item.duplicates++;
       this.stats.duplicates++;
       return { type: 'duplicate', item, parsed };
@@ -119,7 +138,7 @@ export class ScanSession {
   /** Линейные коды, прочитанные один раз и не подтвердившиеся: камера прошла мимо или чтение было ошибочным. */
   expirePending(now) {
     for (const [key, pen] of this.pending) {
-      if (now - pen.last > this.opt.confirmWindowMs) {
+      if (now - pen.last > this.span(this.opt.confirmWindowMs)) {
         this.pending.delete(key);
         this.stats.unconfirmed++;
         if (this.unconfirmedKeys.size < 200) this.unconfirmedKeys.add(key);

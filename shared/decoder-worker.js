@@ -12,6 +12,8 @@ importScripts('../vendor/zxing-wasm/reader.iife.js');
 importScripts('./stripes.js');
 
 let ready = null;
+/** Берёт ли этот zxing серую картинку как есть: проверяется при запуске. */
+let grayOk = false;
 
 function init() {
   if (!ready) {
@@ -20,7 +22,7 @@ function init() {
         locateFile: (path) => new URL('../vendor/zxing-wasm/' + path, self.location.href).href,
       },
       fireImmediately: true,
-    });
+    }).then(async () => { grayOk = await readsGray(); });
   }
   return ready;
 }
@@ -30,6 +32,7 @@ function init() {
 let planes = null;
 let gray = null;
 let rgba = null;
+let pgm = null;
 
 function grayBuffer(size) {
   if (!gray || gray.length !== size) gray = new Uint8Array(size);
@@ -95,12 +98,54 @@ function toImage(pixels, width, height) {
   return typeof ImageData === 'function' ? new ImageData(pixels, width, height) : { data: pixels, width, height };
 }
 
-/** Яркость → картинка, какую принимает zxing. */
+/** Яркость → цветная картинка. Запасной путь: если zxing не берёт серую. */
 function imageOfGray(light, width, height) {
   if (!rgba || rgba.length !== width * height * 4) rgba = new Uint8ClampedArray(width * height * 4);
   const px = new Uint32Array(rgba.buffer);
   for (let i = 0; i < px.length; i++) px[i] = 0xff000000 | (light[i] * 0x010101);
   return toImage(rgba, width, height);
+}
+
+/**
+ * Яркость → файл PGM: из него zxing берёт серую картинку как есть. Цветную он сам сводит обратно в серую, и вместе с
+ * нашим переводом в цвет это два лишних прохода по кадру — седьмая часть времени на квадратные коды. Точки те же.
+ */
+function pgmOfGray(light, width, height) {
+  const head = `P5\n${width} ${height}\n255\n`;
+  const size = head.length + width * height;
+  if (!pgm || pgm.length < size) pgm = new Uint8Array(size);
+  for (let i = 0; i < head.length; i++) pgm[i] = head.charCodeAt(i);
+  pgm.set(light, head.length);
+  return pgm.length === size ? pgm : pgm.subarray(0, size);
+}
+
+/** Маленький DataMatrix со словом «OK». */
+const PROBE = ['1010101010', '1010010111', '1001110110', '1100100011', '1001010010', '1001011001', '1100100000', '1001010011', '1000000010', '1111111111'];
+
+/**
+ * Читает ли этот zxing серую картинку. Если нет, он не скажет об ошибке, а просто ничего не найдёт — и сканер молча
+ * не прочёл бы ни одного квадратного кода. Поэтому при запуске проверяем на известном коде.
+ */
+async function readsGray() {
+  const k = 4;
+  const quiet = 3;
+  const side = (PROBE.length + 2 * quiet) * k;
+  const light = new Uint8Array(side * side).fill(255);
+  PROBE.forEach((row, y) => {
+    for (let x = 0; x < row.length; x++) {
+      if (row[x] !== '1') continue;
+      for (let dy = 0; dy < k; dy++) {
+        const from = ((y + quiet) * k + dy) * side + (x + quiet) * k;
+        light.fill(0, from, from + k);
+      }
+    }
+  });
+  try {
+    const found = await ZXingWASM.readBarcodes(pgmOfGray(light, side, side), { formats: ['DataMatrix'], textMode: 'Plain' });
+    return found.length === 1 && found[0].text === 'OK';
+  } catch {
+    return false;
+  }
 }
 
 function plain(r, points) {
@@ -114,7 +159,7 @@ self.onmessage = async (event) => {
     if (m.type === 'init') {
       const t0 = performance.now();
       await init();
-      self.postMessage({ type: 'ready', id: m.id, ms: performance.now() - t0, version: ZXingWASM.ZXING_WASM_VERSION });
+      self.postMessage({ type: 'ready', id: m.id, ms: performance.now() - t0, version: ZXingWASM.ZXING_WASM_VERSION, gray: grayOk });
       return;
     }
     if (m.type !== 'decode') return;
@@ -146,7 +191,7 @@ self.onmessage = async (event) => {
     const copied = performance.now();
     const results = [];
     if (m.matrix) {
-      const found = await ZXingWASM.readBarcodes(image || imageOfGray(light, width, height), m.matrix);
+      const found = await ZXingWASM.readBarcodes(image || (grayOk ? pgmOfGray(light, width, height) : imageOfGray(light, width, height)), m.matrix);
       for (const r of found) results.push(plain(r, [r.position.topLeft, r.position.topRight, r.position.bottomRight, r.position.bottomLeft]));
     }
     const matrixDone = performance.now();

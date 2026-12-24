@@ -156,6 +156,53 @@ export class NativeDecoder {
   dispose() {}
 }
 
+/**
+ * Второй поток распознавания. На быстром телефоне он не нужен. На медленном квадратные и линейные коды одного кадра
+ * ищутся одновременно, каждый в своём потоке, — если это на деле сокращает кадр: ядра могут быть заняты камерой.
+ */
+export const THREADS = {
+  /** Кадр разбирается дольше этого — телефон медленный, мс. */
+  slowMs: 120,
+  /** По скольким кадрам судить: медленно ли, и стало ли быстрее. */
+  judge: 5,
+  /** Второй поток остаётся, если кадр стал короче хотя бы на пятую часть. */
+  gain: 0.8,
+  /** Меньше ядер — второй поток только отнимет время у камеры. */
+  minCores: 4,
+  /** Первые кадры нового потока не в счёт: он ещё разгоняется. */
+  warmUp: 2,
+  /** С двумя потоками камера должна отдавать не меньше этой доли прежних кадров: иначе они отняты у неё. */
+  camera: 0.8,
+};
+
+/** Сколько кадров камера уже отдала этому видео; null — браузер не говорит. */
+function shotsOf(video) {
+  try {
+    return video.getVideoPlaybackQuality().totalVideoFrames;
+  } catch {
+    return null;
+  }
+}
+
+/** Кадров камеры в секунду за время замера; null — замер короче полусекунды или счёта кадров нет. */
+function cameraRate(seen) {
+  return seen.ms >= 500 && Number.isFinite(seen.shots) ? (seen.shots * 1000) / seen.ms : null;
+}
+
+function median(values) {
+  return [...values].sort((a, b) => a - b)[values.length >> 1];
+}
+
+/** Ответы двух потоков об одном кадре — как один: квадратные коды нашёл первый, линейные — второй. */
+function together(square, lines) {
+  return {
+    ...square, results: [...square.results, ...lines.results], linearMs: lines.linearMs,
+    copyMs: Math.max(square.copyMs, lines.copyMs),
+    // Потоки работали одновременно: кадр занял столько, сколько дольший из них.
+    busyMs: Math.max(square.copyMs + square.matrixMs, lines.copyMs + lines.linearMs),
+  };
+}
+
 export class ZxingDecoder {
   /**
    * @param {string[]} formats виды кодов: datamatrix, code128, …
@@ -165,15 +212,33 @@ export class ZxingDecoder {
     this.kind = 'zxing';
     this.matrix = matrixOptions(formats, options.tryHarder);
     this.linear = linearOptions(formats);
-    this.worker = new Worker(options.workerUrl);
+    this.workerUrl = options.workerUrl;
     this.pending = new Map();
     this.seq = 0;
+    this.worker = this.spawn();
     this.canvas = null;
     /** Брать ли кадр прямо из видео; directError — почему нет. */
     this.direct = typeof self.VideoFrame === 'function';
     this.directError = this.direct ? '' : 'браузер не умеет';
     this.directFails = 0;
-    this.worker.onmessage = (event) => {
+    /** Второй поток: { worker, ready, kept, turn, warm, pair, single, … }. Появляется, когда телефон оказался медленным. */
+    this.twin = null;
+    /**
+     * Чем кончилась проба второго потока: { before, after, helped, camera } — кадр в один поток и в два, мс;
+     * camera — { before, after }, кадров камеры в секунду, если поток отключён из-за неё.
+     */
+    this.twinNote = null;
+    /** Последний кадр разбирали два потока. */
+    this.paired = false;
+    this.recent = [];
+    const cores = (self.navigator && self.navigator.hardwareConcurrency) || 0;
+    /** Второй поток не пробуем: делить нечего, ядер мало или проба уже была. */
+    this.noTwin = !(this.matrix && this.linear) || cores < THREADS.minCores;
+  }
+
+  spawn() {
+    const worker = new Worker(this.workerUrl);
+    worker.onmessage = (event) => {
       const m = event.data;
       const waiter = this.pending.get(m.id);
       if (!waiter) return;
@@ -181,22 +246,97 @@ export class ZxingDecoder {
       if (m.type === 'error') waiter.reject(Object.assign(new Error(m.message), { stage: m.stage }));
       else waiter.resolve(m);
     };
-    this.worker.onerror = (event) => {
-      const error = new Error(event.message || 'поток распознавания не запустился');
-      for (const waiter of this.pending.values()) waiter.reject(error);
-      this.pending.clear();
-    };
+    worker.onerror = (event) => this.fail(worker, new Error(event.message || 'поток распознавания не запустился'));
+    return worker;
   }
 
-  call(message, transfer = []) {
+  /** Поток сломался или остановлен: того, чего от него ждали, не будет. */
+  fail(worker, error) {
+    for (const [id, waiter] of this.pending) {
+      if (waiter.worker !== worker) continue;
+      this.pending.delete(id);
+      waiter.reject(error);
+    }
+    if (this.twin && this.twin.worker === worker) this.dropTwin();
+  }
+
+  call(message, transfer = [], worker = this.worker) {
     const id = ++this.seq;
-    this.worker.postMessage({ ...message, id }, transfer);
-    return new Promise((resolve, reject) => { this.pending.set(id, { resolve, reject }); });
+    worker.postMessage({ ...message, id }, transfer);
+    return new Promise((resolve, reject) => { this.pending.set(id, { resolve, reject, worker }); });
   }
 
+  /** gray — берёт ли zxing серую картинку как есть (false — кадр идёт через RGBA). */
   async ready() {
     const m = await this.call({ type: 'init' });
-    return { ms: m.ms, version: m.version };
+    return { ms: m.ms, version: m.version, gray: m.gray };
+  }
+
+  /** Сколько потоков разбирает кадр сейчас. */
+  get threads() {
+    return this.twin && this.twin.ready ? 2 : 1;
+  }
+
+  /** Идёт проба второго потока: кадры камеры в это время приходят неровно, и судить по ним о самой камере нельзя. */
+  get trying() {
+    return !!this.twin && this.twin.ready && !this.twin.kept;
+  }
+
+  /**
+   * Кадр разобран за ms. Медленно — запускается второй поток, и дальше кадры идут через один: то в два потока, то в
+   * один. Так сравниваются одни и те же секунды, и от того, на что в это время смотрит камера, итог не зависит.
+   * @param {number|null} shots сколько кадров отдала за это время камера
+   */
+  judge(ms, shots) {
+    const twin = this.twin;
+    if (!twin) {
+      if (this.noTwin) return;
+      this.recent.push(ms);
+      if (this.recent.length > THREADS.judge) this.recent.shift();
+      if (this.recent.length === THREADS.judge && median(this.recent) > THREADS.slowMs) this.startTwin();
+      return;
+    }
+    if (!twin.ready || twin.kept) return;
+    if (twin.warm > 0) {
+      twin.warm--;
+      return;
+    }
+    (this.paired ? twin.pair : twin.single).push(ms);
+    const seen = this.paired ? twin.pairSeen : twin.singleSeen;
+    seen.ms += ms;
+    seen.shots += shots === null ? NaN : shots;
+    twin.turn = !this.paired;
+    if (twin.pair.length < THREADS.judge || twin.single.length < THREADS.judge) return;
+    const before = median(twin.single);
+    const after = median(twin.pair);
+    // Кадр мог стать короче за счёт камеры: ядер мало, и второй поток отнимает их у неё.
+    const camera = { before: cameraRate(twin.singleSeen), after: cameraRate(twin.pairSeen) };
+    const starved = camera.before !== null && camera.after !== null && camera.after < THREADS.camera * camera.before;
+    this.twinNote = { before, after, helped: !starved && after <= THREADS.gain * before, camera: starved ? camera : null };
+    if (this.twinNote.helped) twin.kept = true;
+    else this.dropTwin();
+  }
+
+  startTwin() {
+    const twin = {
+      worker: this.spawn(), ready: false, kept: false, turn: true, warm: THREADS.warmUp, pair: [], single: [],
+      pairSeen: { ms: 0, shots: 0 }, singleSeen: { ms: 0, shots: 0 },
+    };
+    this.twin = twin;
+    this.call({ type: 'init' }, [], twin.worker).then(() => { twin.ready = true; }, () => {
+      // Не запустился: работа идёт как шла, в один поток.
+      if (this.twin === twin) this.dropTwin();
+    });
+  }
+
+  /** Второй поток больше не нужен и пробоваться не будет. */
+  dropTwin() {
+    this.noTwin = true;
+    const twin = this.twin;
+    if (!twin) return;
+    this.twin = null;
+    twin.worker.terminate();
+    this.fail(twin.worker, new Error('второй поток остановлен'));
   }
 
   /**
@@ -209,8 +349,10 @@ export class ZxingDecoder {
     const t0 = performance.now();
     if (this.direct) {
       try {
+        const shots = this.trying ? shotsOf(video) : null;
         const out = this.output(await this.sendFrame(video, area), t0);
         this.directFails = 0;
+        this.judge(out.ms, shots === null ? null : shotsOf(video) - shots);
         return out;
       } catch (err) {
         if (err.stage !== 'frame') throw err;
@@ -218,6 +360,8 @@ export class ZxingDecoder {
         if (++this.directFails >= 3) {
           this.direct = false;
           this.directError = err.message;
+          // Кадр с холста один, второму потоку дать нечего.
+          this.dropTwin();
         }
       }
     }
@@ -227,22 +371,42 @@ export class ZxingDecoder {
 
   /** Ошибка с пометкой stage: 'frame' — кадр взять не вышло, но тот же кадр ещё можно прочитать через холст. */
   async sendFrame(video, area) {
-    let frame = null;
-    let reply;
+    const frames = [];
+    const replies = [];
+    const twin = this.twin;
+    this.paired = !!twin && twin.ready && (twin.kept || twin.turn);
     try {
-      frame = new self.VideoFrame(video);
+      const frame = new self.VideoFrame(video);
+      frames.push(frame);
       const seen = frame.visibleRect;
       // Бывает, что кадр лежит на боку и поворачивается только при показе: координаты области ему не подходят.
       if (frame.rotation || frame.flip || seen.width !== video.videoWidth || seen.height !== video.videoHeight) {
         throw new Error('кадр повёрнут');
       }
-      const rect = { x: seen.x + area.sx, y: seen.y + area.sy, width: area.sw, height: area.sh };
-      reply = this.call({ type: 'decode', frame, rect, step: area.step, matrix: this.matrix, linear: this.linear }, [frame]);
+      const job = { type: 'decode', rect: { x: seen.x + area.sx, y: seen.y + area.sy, width: area.sw, height: area.sh }, step: area.step };
+      if (this.paired) {
+        // Второму потоку — тот же кадр: точки при этом не копируются.
+        const same = frame.clone();
+        frames.push(same);
+        replies.push(this.call({ ...job, frame, matrix: this.matrix, linear: null }, [frame]));
+        replies.push(this.call({ ...job, frame: same, matrix: null, linear: this.linear }, [same], twin.worker));
+      } else {
+        replies.push(this.call({ ...job, frame, matrix: this.matrix, linear: this.linear }, [frame]));
+      }
     } catch (err) {
-      if (frame) frame.close();
+      for (const frame of frames) frame.close();
+      for (const reply of replies) reply.catch(() => {});
       throw Object.assign(new Error((err && err.message) || String(err)), { stage: 'frame' });
     }
-    return reply;
+    // Ждём оба потока и при ошибке: иначе ответ второго пришёл бы уже к следующему кадру.
+    const done = await Promise.allSettled(replies);
+    const failed = done.find((d) => d.status === 'rejected');
+    if (failed) {
+      // С двумя потоками кадр не вышел — дальше как раньше, в один: он проверен на всех телефонах.
+      if (this.paired) this.dropTwin();
+      throw failed.reason;
+    }
+    return done.length === 1 ? done[0].value : together(done[0].value, done[1].value);
   }
 
   /** @param {{canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D}} image картинка на холсте; @param {number} t0 когда за неё взялись */
@@ -259,12 +423,14 @@ export class ZxingDecoder {
     const ms = performance.now() - t0;
     const copy = copied + m.copyMs;
     // wait — передача туда и обратно: растёт, когда занята сама страница.
-    const wait = Math.max(0, ms - copy - m.matrixMs - m.linearMs);
+    const wait = Math.max(0, ms - (m.busyMs === undefined ? copy + m.matrixMs + m.linearMs : m.busyMs));
     return { ms, parts: { copy, matrix: m.matrixMs, linear: m.linearMs, wait }, source: m.source || 'холст', white: m.white, results: m.results };
   }
 
   dispose() {
     this.worker.terminate();
+    if (this.twin) this.twin.worker.terminate();
+    this.twin = null;
     for (const waiter of this.pending.values()) waiter.reject(new Error('распознаватель остановлен'));
     this.pending.clear();
   }
