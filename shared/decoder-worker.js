@@ -148,9 +148,8 @@ async function readsGray() {
   }
 }
 
-/** lines — в скольких строках полосы совпал линейный код: по ним видно, насколько чтению можно верить. */
 function plain(r, points) {
-  return { text: r.text, format: r.format, symbologyId: r.symbologyIdentifier, contentType: r.contentType, points, lines: r.lineCount || 0 };
+  return { text: r.text, format: r.format, symbologyId: r.symbologyIdentifier, contentType: r.contentType, points };
 }
 
 self.onmessage = async (event) => {

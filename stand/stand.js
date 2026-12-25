@@ -10,7 +10,7 @@ import { probeNative, NativeDecoder, ZxingDecoder, computeArea } from '../shared
 import { CameraSample, DropWatch, OwnExposure, Timeline } from '../shared/camera-watch.js';
 import { buildReport, num } from './report.js';
 
-const VERSION = '0.11';
+const VERSION = '0.12';
 /** Свои файлы страницы: когда выходит новая версия, они берутся заново все сразу. */
 const PAGE_FILES = [
   './', 'stand.css', 'stand.js', 'report.js', '../shared/scan-core.js', '../shared/scan-session.js', '../shared/decoders.js',

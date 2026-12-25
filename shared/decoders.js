@@ -171,8 +171,13 @@ export const THREADS = {
   minCores: 4,
   /** Первые кадры нового потока не в счёт: он ещё разгоняется. */
   warmUp: 2,
-  /** С двумя потоками камера должна отдавать не меньше этой доли прежних кадров: иначе они отняты у неё. */
-  camera: 0.8,
+  /**
+   * С двумя потоками камера должна отдавать не меньше этой доли прежних кадров: иначе они отняты у неё. Порог тот же,
+   * с которого страница и сама считает, что кадров стало мало (DropWatch.fallen). Строже нельзя: счётчик кадров на
+   * слабом телефоне под нагрузкой идёт рывками — 24.12.2026 он показал 13 кадров в секунду против 17, хотя камера всё
+   * это время снимала 28, и второй поток был отключён зря, на весь сеанс.
+   */
+  camera: 0.6,
   /**
    * Проба не помогла — ещё две: через столько миллисекунд разбора после первой и после второй. В первые секунды
    * телефон занят запуском страницы, и проба выходит хуже, чем было бы потом: на слабом телефоне 24.12.2026 в только
@@ -232,7 +237,7 @@ export class ZxingDecoder {
     /**
      * Чем кончилась последняя проба второго потока: { before, after, helped, camera, again, earlier } — кадр в один
      * поток и в два, мс; camera — { before, after }, кадров камеры в секунду, если поток отключён из-за неё;
-     * again — проба повторится; earlier — пробы до этой, которые не помогли: [{ before, after }].
+     * again — проба повторится; earlier — пробы до этой, которые не помогли: [{ before, after, camera? }].
      */
     this.twinNote = null;
     /** Пробы, которые не помогли. */
@@ -329,13 +334,13 @@ export class ZxingDecoder {
     const camera = { before: cameraRate(twin.singleSeen), after: cameraRate(twin.pairSeen) };
     const starved = camera.before !== null && camera.after !== null && camera.after < THREADS.camera * camera.before;
     const helped = !starved && after <= THREADS.gain * before;
-    // Отнятые у камеры кадры — не случайность первых секунд: такую пробу повторять незачем.
-    const again = !helped && !starved && this.tried.length < THREADS.retryAfterMs.length;
+    // Проба повторяется и тогда, когда кадры отняты у камеры: один замер её кадров бывает ошибочным.
+    const again = !helped && this.tried.length < THREADS.retryAfterMs.length;
     this.twinNote = { before, after, helped, camera: starved ? camera : null, again, earlier: this.tried.slice() };
     if (helped) twin.kept = true;
     else if (again) {
       this.rest = THREADS.retryAfterMs[this.tried.length];
-      this.tried.push({ before, after });
+      this.tried.push(starved ? { before, after, camera } : { before, after });
       // Медленный ли телефон, после передышки решается заново.
       this.recent = [];
       this.stopTwin();

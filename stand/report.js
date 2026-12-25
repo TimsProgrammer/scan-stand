@@ -4,7 +4,7 @@
 // серийного номера. Этого хватает, чтобы понять, что зашито в этикетках и как быстро они читаются.
 
 import { maskKey, shapeOf, kindLabel, formatLabel, expiryLabel } from '../shared/scan-core.js';
-import { median, ONE_READ } from '../shared/scan-session.js';
+import { median } from '../shared/scan-session.js';
 
 const KIND_ORDER = ['box', 'unit', 'gtin', 'other'];
 /** Отчёт присылают одним сообщением Telegram, а в нём 4096 знаков. */
@@ -179,12 +179,15 @@ export function buildReport(d) {
     const t = dec.threads;
     const cam = t.camera;
     const tries = ((t.earlier && t.earlier.length) || 0) + 1;
-    const earlier = (t.earlier || []).map((e) => `${num(e.after)} мс против ${num(e.before)}`).join(', ');
+    const earlier = (t.earlier || []).map((e) => (e.camera
+      ? `камера ${num(e.camera.after)} кадров в секунду против ${num(e.camera.before)}`
+      : `${num(e.after)} мс против ${num(e.before)}`)).join(', ');
     lines.push(t.helped
       ? `Распознавание в два потока: кадр — ${num(t.after)} мс вместо ${num(t.before)}` +
         (earlier ? ` (${tries === 2 ? 'со' : 'с'} ${tries}-й пробы; до того — ${earlier})` : '')
       : cam
-        ? `Второй поток распознавания отключён: с ним камера отдавала ${num(cam.after)} кадров в секунду вместо ${num(cam.before)}`
+        ? `Второй поток распознавания ${t.again ? 'пока отключён' : 'отключён'}: с ним камера отдавала ${num(cam.after)} кадров в секунду вместо ` +
+          `${num(cam.before)}` + (t.again ? '; проба повторится' : earlier ? ` (проб: ${tries})` : '')
         : t.again
           ? `Второй поток распознавания пока не помог: кадр — ${num(t.after)} мс против ${num(t.before)} в один; проба повторится`
           : `Второй поток распознавания не помог: кадр — ${num(t.after)} мс против ${num(t.before)} в один` +
@@ -250,11 +253,6 @@ export function buildReport(d) {
   lines.push(`Линейные коды, прочитанные один раз и не подтверждённые: ${u.total}` +
     (u.total ? ` (потом приняты — ${u.later}, так и не приняты — ${u.never.length}${lost ? ': ' + lost : ''}; ` +
       `похожи на принятые — ${u.similar.length})` : ''));
-  const single = s.list().filter((item) => item.single).length;
-  if (single) {
-    lines.push(`Номера коробок, принятые с одного чтения линейного кода: ${single} (телефон медленный; код совпал не меньше чем в ` +
-      `${ONE_READ.lines} строках полосы)`);
-  }
 
   if (s.pass === 2) {
     const cmp = s.comparePasses();
@@ -320,7 +318,7 @@ export function buildReport(d) {
       if (item.parsed.expiry) extra.push('срок ' + (expiryLabel(item.parsed.expiry) || item.parsed.expiry));
       if (item.parsed.count) extra.push(item.parsed.count + ' шт.');
       const line = ` ${item.n}. ${kindLabel(item.kind)} ${maskKey(item.parsed)} · ${formatsOf(item)} · видели ${item.sightings} ${plural(item.sightings, 'раз', 'раза', 'раз')}` +
-        (item.single ? ' · с одного чтения' : '') + (extra.length ? ' · ' + extra.join(', ') : '');
+        (extra.length ? ' · ' + extra.join(', ') : '');
       room -= line.length + 1;
       if (room < 0) break;
       shown.push(line);
